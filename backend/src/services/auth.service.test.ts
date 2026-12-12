@@ -87,16 +87,37 @@ function createTestService(
 test('registration normalizes email, hashes the password, and creates a revocable session', async () => {
   const { repository, service } = createTestService(new Date('2026-01-01T00:00:00.000Z'))
 
-  const result = await service.register('  Linh Nguyen ', '  Linh@Example.com ', 'correct-horse')
+  const result = await service.register('  Linh Nguyen ', '  Linh@Example.com ', 'Horse1234')
 
   assert.equal(result.user.name, 'Linh Nguyen')
   assert.equal(result.user.email, 'linh@example.com')
   assert.equal(result.user.role, Role.USER)
   assert.equal('password' in result.user, false)
-  assert.notEqual(repository.users[0].password, 'correct-horse')
+  assert.notEqual(repository.users[0].password, 'Horse1234')
   assert.equal(repository.sessions.length, 1)
   assert.notEqual(repository.sessions[0].tokenHash, result.session.secret)
   assert.equal(result.session.expiresAt.toISOString(), '2026-01-08T00:00:00.000Z')
+})
+
+test('registration enforces 8-12 character passwords containing both letters and numbers', async () => {
+  const { service } = createTestService(new Date())
+  const invalidPasswords = ['Abc1234', 'Abcdefgh12345', 'abcdefgh', '12345678', '']
+
+  for (const invalidPassword of invalidPasswords) {
+    await assert.rejects(
+      service.register('Linh', 'linh@example.com', invalidPassword),
+      (error: unknown) => {
+        assert.deepEqual(error, {
+          status: 400,
+          message: 'Password must be 8 to 12 characters and include both letters and numbers',
+        })
+        return true
+      },
+    )
+  }
+
+  const valid = await service.register('Linh', 'valid@example.com', 'Admin@123456')
+  assert.equal(valid.user.email, 'valid@example.com')
 })
 
 test('registration rejects an already registered normalized email', async () => {
@@ -168,7 +189,7 @@ test('login refuses Google-only users without revealing their account type', asy
 test('logout revokes the opaque session and expired sessions are rejected', async () => {
   const now = new Date('2026-01-01T00:00:00.000Z')
   const { repository, service } = createTestService(now)
-  const registered = await service.register('Linh', 'linh@example.com', 'correct-horse')
+  const registered = await service.register('Linh', 'linh@example.com', 'Horse1234')
 
   assert.equal((await service.authenticateSession(registered.session.secret)).userId, registered.user.id)
   await service.revokeSession(registered.session.secret)

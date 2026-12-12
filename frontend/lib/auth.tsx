@@ -46,6 +46,35 @@ function payloadUser(data: AuthUser | { user?: AuthUser } | undefined) {
   return 'id' in data ? data : data.user
 }
 
+export const PASSWORD_MIN_LENGTH = 8
+export const PASSWORD_MAX_LENGTH = 12
+export const PASSWORD_RULE_MESSAGE =
+  'Mật khẩu phải dài 8-12 ký tự, bao gồm cả chữ cái và chữ số (ví dụ: PcStore12).'
+
+export function getPasswordValidationChecks(password: string) {
+  return {
+    length: password.length >= PASSWORD_MIN_LENGTH && password.length <= PASSWORD_MAX_LENGTH,
+    hasLetter: /[A-Za-z]/.test(password),
+    hasNumber: /\d/.test(password),
+  }
+}
+
+/** Returns true when the password is an 8-12 character string containing at least one letter and one digit. */
+export function isValidPassword(password: string): boolean {
+  const checks = getPasswordValidationChecks(password)
+  return checks.length && checks.hasLetter && checks.hasNumber
+}
+
+export function getPasswordValidationError(password: string): string | null {
+  const checks = getPasswordValidationChecks(password)
+  const missing: string[] = []
+  if (!checks.length) missing.push(`dài từ ${PASSWORD_MIN_LENGTH} đến ${PASSWORD_MAX_LENGTH} ký tự`)
+  if (!checks.hasLetter) missing.push('có ít nhất 1 chữ cái (a-z, A-Z)')
+  if (!checks.hasNumber) missing.push('có ít nhất 1 chữ số (0-9)')
+  if (missing.length === 0) return null
+  return `Mật khẩu chưa đạt yêu cầu: phải ${missing.join(', ')}. Ví dụ: PcStore12.`
+}
+
 export function safeReturnUrl(value: unknown) {
   if (
     typeof value === 'string'

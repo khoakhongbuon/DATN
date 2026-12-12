@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs'
 import { Role } from '@prisma/client'
 import prisma from '../config/prisma'
+import { isValidPassword, PASSWORD_RULE_MESSAGE } from '../utils/password'
 
 export const publicUserSelect = {
   id: true,
@@ -102,8 +103,8 @@ export async function createUser(data: {
     userError(400, 'A valid email is required')
   }
 
-  if (!data.password || typeof data.password !== 'string' || data.password.length < 8 || data.password.length > 72) {
-    userError(400, 'Password must be between 8 and 72 characters')
+  if (!isValidPassword(data.password)) {
+    userError(400, PASSWORD_RULE_MESSAGE)
   }
 
   const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } })
@@ -133,6 +134,45 @@ export async function createUser(data: {
   })
 }
 
+export type UpdateUserDependencies = {
+  findUserById: (id: string) => Promise<{ id: string; email: string } | null>
+  findUserByEmail: (email: string) => Promise<{ id: string } | null>
+  hashPassword: (password: string) => Promise<string>
+  updateUserRecord: (id: string, data: Record<string, unknown>) => Promise<unknown>
+  transaction: <T>(
+    callback: (tx: {
+      updateUser: (id: string, data: Record<string, unknown>) => Promise<unknown>
+      deleteUserSessions: (userId: string) => Promise<void>
+    }) => Promise<T>,
+  ) => Promise<T>
+}
+
+const defaultUpdateUserDeps: UpdateUserDependencies = {
+  findUserById: (id) => prisma.user.findUnique({ where: { id }, select: { id: true, email: true } }),
+  findUserByEmail: (email) => prisma.user.findUnique({ where: { email }, select: { id: true } }),
+  hashPassword: (password) => bcrypt.hash(password, 12),
+  updateUserRecord: (id, data) =>
+    prisma.user.update({
+      where: { id },
+      data,
+      select: publicUserSelect,
+    }),
+  transaction: (callback) =>
+    prisma.$transaction(async (tx) =>
+      callback({
+        updateUser: (id, data) =>
+          tx.user.update({
+            where: { id },
+            data,
+            select: publicUserSelect,
+          }),
+        deleteUserSessions: async (userId) => {
+          await tx.session.deleteMany({ where: { userId } })
+        },
+      }),
+    ),
+}
+
 export async function updateUser(
   id: string,
   data: {
@@ -142,14 +182,15 @@ export async function updateUser(
     phone?: string | null
     role?: string
   },
-  currentAdminId?: string
+  currentAdminId?: string,
+  deps: UpdateUserDependencies = defaultUpdateUserDeps,
 ) {
   if (!id) userError(400, 'User ID is required')
 
-  const existing = await prisma.user.findUnique({ where: { id } })
+  const existing = await deps.findUserById(id)
   if (!existing) userError(404, 'User not found')
 
-  const updateData: any = {}
+  const updateData: Record<string, unknown> = {}
 
   if (data.name !== undefined) {
     updateData.name = data.name ? String(data.name).trim() : null
@@ -165,17 +206,18 @@ export async function updateUser(
     if (!isValidEmail(normalizedEmail)) userError(400, 'A valid email is required')
 
     if (normalizedEmail !== existing.email) {
-      const duplicate = await prisma.user.findUnique({ where: { email: normalizedEmail } })
+      const duplicate = await deps.findUserByEmail(normalizedEmail)
       if (duplicate) userError(409, 'Email already in use')
       updateData.email = normalizedEmail
     }
   }
 
-  if (data.password !== undefined) {
-    if (typeof data.password !== 'string' || data.password.length < 8 || data.password.length > 72) {
-      userError(400, 'Password must be between 8 and 72 characters')
+  const hasPasswordChange = data.password !== undefined
+  if (hasPasswordChange) {
+    if (!isValidPassword(data.password)) {
+      userError(400, PASSWORD_RULE_MESSAGE)
     }
-    updateData.password = await bcrypt.hash(data.password, 12)
+    updateData.password = await deps.hashPassword(data.password)
   }
 
   if (data.role !== undefined) {
@@ -191,10 +233,14 @@ export async function updateUser(
     updateData.role = upperRole as Role
   }
 
-  return prisma.user.update({
-    where: { id },
-    data: updateData,
-    select: publicUserSelect,
+  if (!hasPasswordChange) {
+    return deps.updateUserRecord(id, updateData)
+  }
+
+  return deps.transaction(async (tx) => {
+    const updatedUser = await tx.updateUser(id, updateData)
+    await tx.deleteUserSessions(id)
+    return updatedUser
   })
 }
 

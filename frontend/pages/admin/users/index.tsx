@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/router'
 import { AdminLayout } from '../../../components/admin/AdminLayout'
-import { useAuth } from '../../../lib/auth'
+import { PasswordRequirements } from '../../../components/PasswordRequirements'
+import { getPasswordValidationError, useAuth } from '../../../lib/auth'
 import { apiFetch } from '../../../lib/cart'
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:4000'
@@ -220,8 +221,9 @@ export default function AdminUsersPage() {
       setCreateError('Vui lòng nhập email.')
       return
     }
-    if (!createForm.password || createForm.password.length < 8) {
-      setCreateError('Mật khẩu bắt buộc và phải có ít nhất 8 ký tự.')
+    const passwordError = getPasswordValidationError(createForm.password)
+    if (passwordError) {
+      setCreateError(passwordError)
       return
     }
 
@@ -280,9 +282,12 @@ export default function AdminUsersPage() {
       return
     }
 
-    if (editForm.password && editForm.password.length < 8) {
-      setEditError('Mật khẩu mới phải có tối thiểu 8 ký tự.')
-      return
+    if (editForm.password) {
+      const passwordError = getPasswordValidationError(editForm.password)
+      if (passwordError) {
+        setEditError(passwordError)
+        return
+      }
     }
 
     setEditSubmitting(true)
@@ -293,8 +298,8 @@ export default function AdminUsersPage() {
         phone: editForm.phone.trim() || null,
         role: editForm.role,
       }
-      if (editForm.password.trim()) {
-        bodyPayload.password = editForm.password.trim()
+      if (editForm.password) {
+        bodyPayload.password = editForm.password
       }
 
       const res = await apiFetch(`/api/users/${editingUser.id}`, {
@@ -745,7 +750,7 @@ export default function AdminUsersPage() {
               </div>
             )}
 
-            <form onSubmit={handleCreateSubmit} className="mt-4 space-y-4">
+            <form onSubmit={handleCreateSubmit} noValidate className="mt-4 space-y-4">
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-600">
                   Họ và tên
@@ -809,12 +814,12 @@ export default function AdminUsersPage() {
                 <input
                   type="password"
                   required
-                  minLength={8}
                   value={createForm.password}
                   onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
-                  placeholder="Tối thiểu 8 ký tự"
+                  placeholder="8-12 ký tự, gồm cả chữ và số"
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                 />
+                <PasswordRequirements password={createForm.password} />
                 <p className="mt-1 text-[11px] text-slate-500">Mật khẩu sẽ được mã hóa an toàn qua bcryptjs.</p>
               </div>
 
@@ -865,7 +870,7 @@ export default function AdminUsersPage() {
               </div>
             )}
 
-            <form onSubmit={handleEditSubmit} className="mt-4 space-y-4">
+            <form onSubmit={handleEditSubmit} noValidate className="mt-4 space-y-4">
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-600">
                   Họ và tên
@@ -932,13 +937,13 @@ export default function AdminUsersPage() {
                 </label>
                 <input
                   type="password"
-                  minLength={8}
                   value={editForm.password}
                   onChange={(e) => setEditForm({ ...editForm, password: e.target.value })}
                   placeholder="Để trống nếu không muốn đổi mật khẩu"
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                 />
-                <p className="mt-1 text-[11px] text-slate-500">Chỉ điền nếu muốn cấp lại mật khẩu cho người dùng này (tối thiểu 8 ký tự).</p>
+                <p className="mt-1 text-[11px] text-slate-500">Chỉ điền nếu muốn cấp lại mật khẩu cho người dùng này.</p>
+                {editForm.password ? <PasswordRequirements password={editForm.password} /> : null}
               </div>
 
               <div className="mt-6 flex items-center justify-end gap-3 border-t border-slate-100 pt-4">

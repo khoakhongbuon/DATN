@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import bcrypt from 'bcryptjs'
 import { Role } from '@prisma/client'
 import prisma from '../config/prisma'
+import { isValidPassword, PASSWORD_RULE_MESSAGE } from '../utils/password'
 import { verifyGoogleIdToken, type GoogleIdentity } from './google-auth.service'
 
 export type AuthUserRecord = {
@@ -78,8 +79,8 @@ function normalizeEmail(email: unknown): string {
 }
 
 function validatePassword(password: unknown): asserts password is string {
-  if (typeof password !== 'string' || password.length < 8 || password.length > 72) {
-    authError(400, 'Password must be between 8 and 72 characters')
+  if (!isValidPassword(password)) {
+    authError(400, PASSWORD_RULE_MESSAGE)
   }
 }
 

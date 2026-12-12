@@ -129,6 +129,7 @@ function createDependencies(options: {
   findProductContext?: ChatDependencies['findProductContext']
   requestGeminiCompletion?: ChatDependencies['requestGeminiCompletion']
   recommendBuild?: ChatDependencies['recommendBuild']
+  requestTimeoutMs?: number
   logProviderError?: (event: LogEvent) => void
 } = {}): ChatDependencies {
   return {
@@ -137,6 +138,7 @@ function createDependencies(options: {
     requestGeminiCompletion: options.requestGeminiCompletion
       ?? (async () => validResponse),
     recommendBuild: options.recommendBuild ?? (async () => recommendedBuild()),
+    ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
     logProviderError: options.logProviderError ?? (() => undefined),
   }
 }
@@ -320,7 +322,7 @@ test('Gemini uses its configured key and default model and returns catalog-backe
     image: product.image,
   }])
   assert.equal(requestedApiKey, 'test-gemini-key')
-  assert.equal(requestedModel, 'gemini-2.5-flash')
+  assert.equal(requestedModel, 'gemini-3.5-flash-lite')
   assert.equal(requestedMessages?.[1].content.includes(chatQuestion), true)
   assert.equal(requestedMessages?.[1].content.includes('"price":13490000'), true)
   assert.equal(requestedMessages?.[1].content.includes('"socket":"AM5"'), true)
@@ -639,6 +641,61 @@ test('production Gemini error logs omit provider messages and keep the client re
 
   assert.equal(logs[0].providerMessage, undefined)
   assert.equal(logs[0].providerStatus, 400)
+})
+
+test('Gemini timeout aborts hanging requests with 503 and logs safely without secrets', async () => {
+  const chat = await loadChat()
+  const secret = 'gemini-secret-token'
+  process.env.GEMINI_API_KEY = secret
+  process.env.NODE_ENV = 'production'
+  const logs: LogEvent[] = []
+
+  await assert.rejects(
+    chat('Tư vấn CPU', createDependencies({
+      requestTimeoutMs: 25,
+      requestGeminiCompletion: () => new Promise(() => undefined),
+      logProviderError: (event) => logs.push(event),
+    })),
+    (error: unknown) => hasErrorStatus(
+      error,
+      503,
+      'Hệ thống tư vấn AI phản hồi quá chậm. Vui lòng thử lại sau.',
+    ),
+  )
+
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].category, 'provider_timeout')
+  assert.equal(logs[0].errorType, 'GeminiTimeoutError')
+  assert.equal(logs[0].providerMessage, undefined)
+  assert.equal(JSON.stringify(logs).includes(secret), false)
+})
+
+test('upstream Gemini rate limit or abort timeout errors return 503 safely', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'gemini-secret-token'
+  process.env.NODE_ENV = 'production'
+  const logs: LogEvent[] = []
+
+  await assert.rejects(
+    chat('Tư vấn GPU', createDependencies({
+      requestGeminiCompletion: async () => {
+        const error = new Error('429 Resource exhausted')
+        error.name = 'RateLimitError'
+        Object.assign(error, { status: 429, code: 'RESOURCE_EXHAUSTED' })
+        throw error
+      },
+      logProviderError: (event) => logs.push(event),
+    })),
+    (error: unknown) => hasErrorStatus(
+      error,
+      503,
+      'Dịch vụ tư vấn AI hiện không khả dụng. Vui lòng thử lại sau.',
+    ),
+  )
+
+  assert.equal(logs[0].category, 'provider_failed')
+  assert.equal(logs[0].providerStatus, 429)
+  assert.equal(logs[0].providerCode, 'RESOURCE_EXHAUSTED')
 })
 
 test.after(() => {

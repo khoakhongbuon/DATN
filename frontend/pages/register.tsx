@@ -2,7 +2,12 @@ import Link from 'next/link'
 import { useRouter } from 'next/router'
 import { FormEvent, ReactNode, useCallback, useEffect, useState } from 'react'
 import { GoogleSignInButton } from '../components/GoogleSignInButton'
-import { safeReturnUrl, useAuth } from '../lib/auth'
+import { PasswordRequirements } from '../components/PasswordRequirements'
+import {
+  getPasswordValidationError,
+  safeReturnUrl,
+  useAuth,
+} from '../lib/auth'
 
 export default function RegisterPage() {
   const router = useRouter()
@@ -52,8 +57,9 @@ export default function RegisterPage() {
       setError('Email không hợp lệ.')
       return
     }
-    if (password.length < 8 || password.length > 72) {
-      setError('Mật khẩu phải có từ 8 đến 72 ký tự.')
+    const passwordError = getPasswordValidationError(password)
+    if (passwordError) {
+      setError(passwordError)
       return
     }
     if (password !== confirmPassword) {
@@ -76,11 +82,28 @@ export default function RegisterPage() {
 
   return (
     <AuthShell title="Đăng ký tài khoản">
-      <form onSubmit={submit} className="space-y-4">
+      <form onSubmit={submit} noValidate className="space-y-4">
         <Field id="register-name" label="Họ và tên" type="text" autoComplete="name" value={name} onChange={setName} />
         <Field id="register-email" label="Email" type="email" autoComplete="email" value={email} onChange={setEmail} />
-        <Field id="register-password" label="Mật khẩu" type="password" autoComplete="new-password" value={password} onChange={setPassword} />
-        <Field id="register-confirm-password" label="Xác nhận mật khẩu" type="password" autoComplete="new-password" value={confirmPassword} onChange={setConfirmPassword} />
+        <div>
+          <Field
+            id="register-password"
+            label="Mật khẩu"
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            onChange={setPassword}
+          />
+          <PasswordRequirements password={password} />
+        </div>
+        <Field
+          id="register-confirm-password"
+          label="Xác nhận mật khẩu"
+          type="password"
+          autoComplete="new-password"
+          value={confirmPassword}
+          onChange={setConfirmPassword}
+        />
         {error ? <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p> : null}
         <button
           type="submit"
