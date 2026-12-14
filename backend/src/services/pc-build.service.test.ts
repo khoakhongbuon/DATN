@@ -175,7 +175,29 @@ test('asks for clarification rather than guessing an unmatched owned component',
   )
 
   assert.equal(result.status, 'needs_clarification')
-  assert.ok(result.unverified.some((item) => item.includes('CPU')))
+  assert.ok(result.unverified.some((item) => item.includes('CPU đang có chưa xác minh được')))
+})
+
+test('returns Vietnamese compatibility labels in build recommendations', async () => {
+  const result = await recommendBuild(requirements({ useCase: 'gaming' }))
+
+  assert.ok(result.verified.some((item) => item.includes('Socket CPU/mainboard đã được kiểm tra')))
+  assert.ok(result.verified.some((item) => item.includes('Loại RAM tương thích với mainboard')))
+  assert.ok(result.verified.some((item) => item.includes('ước tính PSU')))
+  assert.ok(result.verified.every((item) => !item.includes('Estimated') && !item.includes('Mainboard')))
+  assert.ok(result.unverified.every((item) => !item.includes('unverified')))
+  assert.ok(result.warnings.every((item) => !item.includes('incompatible') && !item.includes('exceeds')))
+})
+
+test('returns a Vietnamese message for an invalid build budget', async () => {
+  await assert.rejects(
+    recommendBuild(requirements({ budgetVnd: 0 })),
+    (error: unknown) => Boolean(
+      error && typeof error === 'object'
+      && 'status' in error && error.status === 400
+      && 'message' in error && error.message === 'Ngân sách cấu hình phải là số nguyên dương hợp lệ.',
+    ),
+  )
 })
 
 test('returns the nearest valid over-budget build with an exact deficit', async () => {

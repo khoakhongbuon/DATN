@@ -579,26 +579,26 @@ function getCompatibilityNotes(
       && specificationValue(product, field) !== undefined
 
   if (cpu && motherboard) {
-    if (has(cpu, 'socket') && has(motherboard, 'socket')) verified.push('CPU/mainboard socket')
-    else unverified.push('CPU/mainboard socket is unverified because a socket specification is missing.')
+    if (has(cpu, 'socket') && has(motherboard, 'socket')) verified.push('Socket CPU/mainboard đã được kiểm tra.')
+    else unverified.push('Chưa thể xác minh socket CPU/mainboard do thiếu thông số socket.')
   }
   if (motherboard && ram) {
-    if (has(motherboard, 'ramType') && has(ram, 'type')) verified.push('Mainboard/RAM type')
-    else unverified.push('Mainboard/RAM type is unverified because a memory-type specification is missing.')
+    if (has(motherboard, 'ramType') && has(ram, 'type')) verified.push('Loại RAM tương thích với mainboard đã được kiểm tra.')
+    else unverified.push('Chưa thể xác minh loại RAM có phù hợp mainboard do thiếu thông số bộ nhớ.')
   }
   if (gpu && caseProduct) {
-    if (has(gpu, 'length') && has(caseProduct, 'gpuClearance')) verified.push('GPU/case clearance')
-    else unverified.push('GPU/case clearance is unverified because a size specification is missing.')
+    if (has(gpu, 'length') && has(caseProduct, 'gpuClearance')) verified.push('Khoảng trống lắp GPU trong case đã được kiểm tra.')
+    else unverified.push('Chưa thể xác minh GPU có vừa case do thiếu thông số kích thước.')
   }
   if (cooler && caseProduct) {
-    if (has(cooler, 'height') && has(caseProduct, 'cpuCoolerClearance')) verified.push('Cooler/case clearance')
-    else unverified.push('Cooler/case clearance is unverified because a height specification is missing.')
+    if (has(cooler, 'height') && has(caseProduct, 'cpuCoolerClearance')) verified.push('Khoảng trống lắp tản nhiệt trong case đã được kiểm tra.')
+    else unverified.push('Chưa thể xác minh tản nhiệt có vừa case do thiếu thông số chiều cao.')
   }
   if (psu && (cpu || gpu)) {
     if (has(psu, 'wattage') && (!cpu || has(cpu, 'tdp')) && (!gpu || has(gpu, 'powerConsumption'))) {
-      verified.push('Estimated PSU wattage')
+      verified.push('Dữ liệu công suất linh kiện đã được dùng để ước tính PSU.')
     } else {
-      unverified.push('Estimated PSU wattage is unverified because a power specification is missing.')
+      unverified.push('Chưa thể ước tính đầy đủ công suất PSU do thiếu thông số công suất linh kiện.')
     }
   }
 
@@ -725,7 +725,7 @@ export async function recommendBuild(
   dependencies: BuildDependencies = defaultDependencies,
 ): Promise<BuildRecommendation> {
   if (!Number.isSafeInteger(requirements.budgetVnd) || requirements.budgetVnd <= 0) {
-    serviceError(400, 'budgetVnd must be a positive safe integer')
+    serviceError(400, 'Ngân sách cấu hình phải là số nguyên dương hợp lệ.')
   }
 
   const roles = rolesForBuild(requirements)

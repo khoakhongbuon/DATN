@@ -262,14 +262,14 @@ export function evaluateGpuPsuConnectors(gpuPowerConnector?: string, psuConnecto
   const psu = parsePsuConnectors(psuConnectors)
 
   if (!gpu.isKnown || !psu.isKnown) {
-    warnings.push('GPU/PSU connector compatibility could not be fully verified from the available specification data.')
+    warnings.push('Chưa thể xác minh đầy đủ khả năng tương thích đầu cấp nguồn giữa GPU và PSU do thiếu dữ liệu thông số.')
     return warnings
   }
 
   if (gpu.requires16Pin) {
     if (!psu.has16Pin) {
       warnings.push(
-        'GPU requires a 16-pin (12VHPWR) power connector, but PSU does not have a native 16-pin cable; an adapter (e.g. multi 8-pin PCIe to 16-pin) or an ATX 3.0 / PCIe 5.0 PSU is required.',
+        'GPU yêu cầu đầu cấp nguồn 16-pin (12VHPWR), nhưng PSU không có cáp 16-pin tương ứng; cần dùng adapter (ví dụ nhiều đầu PCIe 8-pin sang 16-pin) hoặc PSU chuẩn ATX 3.0 / PCIe 5.0.',
       )
     }
     return warnings
@@ -278,7 +278,7 @@ export function evaluateGpuPsuConnectors(gpuPowerConnector?: string, psuConnecto
   if (gpu.count8Pin > 0) {
     if (psu.pcie8PinCount < gpu.count8Pin) {
       warnings.push(
-        `GPU requires ${gpu.count8Pin} x 8-pin PCIe power connector(s), but PSU only provides ${psu.pcie8PinCount} x 8-pin PCIe connector(s).`,
+        `GPU cần ${gpu.count8Pin} đầu cấp nguồn PCIe 8-pin, nhưng PSU chỉ có ${psu.pcie8PinCount} đầu PCIe 8-pin.`,
       )
     }
   }
@@ -307,8 +307,168 @@ function parsePcieVersion(value: string | undefined): number | undefined {
   return Number(match[1])
 }
 
-const SYSTEM_OVERHEAD_WATTS = 120
-const SAFETY_MARGIN_FACTOR = 1.3
+const CPU_POWER_FALLBACKS = [
+  { pattern: /ryzen\s+7\s+7800x3d/i, tdpWatts: 120 },
+]
+const UNKNOWN_CPU_POWER_FALLBACK_WATTS = 300
+const UNKNOWN_GPU_POWER_FALLBACK_WATTS = 600
+const MOTHERBOARD_POWER_WATTS = 50
+const RAM_MODULE_POWER_WATTS = 5
+const SSD_POWER_WATTS = 5
+const NVME_POWER_WATTS = 8
+const HDD_POWER_WATTS = 10
+const AIR_COOLER_POWER_WATTS = 5
+const AIO_POWER_WATTS = 15
+const CASE_FAN_POWER_WATTS = 3
+const DEFAULT_CASE_FAN_POWER_WATTS = 10
+const DEFAULT_RAM_POWER_WATTS = 10
+const DEFAULT_STORAGE_POWER_WATTS = 8
+const PSU_DESIGN_MARGIN_RATIO = 1.3
+const STANDARD_PSU_WATTAGES = [450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 1000, 1200, 1300, 1500, 1600, 2000]
+const NVIDIA_POWER_REFERENCES = [
+  { pattern: /rtx\s*5090\b/i, gpuWatts: 575, systemWatts: 1000 },
+  { pattern: /rtx\s*5080\b/i, gpuWatts: 360, systemWatts: 850 },
+  { pattern: /rtx\s*5070\s*ti\b/i, gpuWatts: 300, systemWatts: 750 },
+  { pattern: /rtx\s*5070\b/i, gpuWatts: 250, systemWatts: 650 },
+  { pattern: /rtx\s*5060\s*ti\b/i, gpuWatts: 180, systemWatts: 600 },
+  { pattern: /rtx\s*5060\b/i, gpuWatts: 145, systemWatts: 550 },
+  { pattern: /rtx\s*5050\b/i, gpuWatts: 130, systemWatts: 550 },
+]
+
+function getNumericSpecification(product: any, field: string): number | undefined {
+  for (const specification of product?.specifications ?? []) {
+    const value = asNumber(specification?.[field])
+    if (value !== undefined && value >= 0) return value
+  }
+  return undefined
+}
+
+function getNumericExtra(product: any, fields: string[]): number | undefined {
+  for (const specification of product?.specifications ?? []) {
+    const extra = specification?.extra
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) continue
+    for (const field of fields) {
+      const value = asNumber((extra as Record<string, unknown>)[field])
+      if (value !== undefined && value >= 0) return value
+    }
+  }
+  return undefined
+}
+
+function getCpuPowerEstimate(cpu: CompatibilityCandidate | undefined, warnings: string[]): number {
+  if (!cpu) return 0
+
+  const packagePower = getNumericExtra(cpu, [
+    'cpuPackagePowerW', 'packagePowerW', 'maximumPackagePowerW', 'maxPackagePowerW',
+    'pptW', 'maximumTurboPowerW', 'maxTurboPowerW', 'pl2W',
+  ])
+  if (packagePower !== undefined && packagePower > 0) return packagePower
+
+  const tdp = getNumericSpecification(cpu, 'tdp')
+  if (tdp !== undefined && tdp > 0) {
+    warnings.push(`CPU đang dùng TDP ${tdp} W làm mức tham chiếu; catalog chưa có dữ liệu công suất package tối đa.`)
+    return tdp
+  }
+
+  const modelFallback = CPU_POWER_FALLBACKS.find(({ pattern }) => pattern.test(cpu.name))
+  if (modelFallback) {
+    warnings.push(`Catalog thiếu dữ liệu công suất CPU; đang dùng mức TDP ${modelFallback.tdpWatts} W do hãng công bố cho model này. Đây không phải công suất package tối đa.`)
+    return modelFallback.tdpWatts
+  }
+
+  warnings.push(`Chưa có dữ liệu công suất CPU; hệ thống dùng allowance ước tính ${UNKNOWN_CPU_POWER_FALLBACK_WATTS} W, không phải thông số do hãng công bố.`)
+  return UNKNOWN_CPU_POWER_FALLBACK_WATTS
+}
+
+function getGpuPowerReference(gpu: CompatibilityCandidate | undefined) {
+  if (!gpu) return undefined
+  return NVIDIA_POWER_REFERENCES.find(({ pattern }) => pattern.test(gpu.name))
+}
+
+function getGpuPowerEstimate(
+  gpu: CompatibilityCandidate | undefined,
+  reference: ReturnType<typeof getGpuPowerReference>,
+  warnings: string[],
+): number {
+  if (!gpu) return 0
+
+  const boardPower = getNumericSpecification(gpu, 'powerConsumption')
+    ?? getNumericExtra(gpu, ['totalGraphicsPowerW', 'gpuBoardPowerW', 'boardPowerW', 'tgpW', 'tbpW'])
+  if (boardPower !== undefined && boardPower > 0) return boardPower
+
+  if (reference) {
+    warnings.push(`Catalog thiếu dữ liệu công suất GPU; đang dùng TGP tham chiếu NVIDIA ${reference.gpuWatts} W.`)
+    return reference.gpuWatts
+  }
+
+  warnings.push(`Chưa có dữ liệu công suất GPU; hệ thống dùng allowance ước tính ${UNKNOWN_GPU_POWER_FALLBACK_WATTS} W, không phải thông số do hãng công bố.`)
+  return UNKNOWN_GPU_POWER_FALLBACK_WATTS
+}
+
+function estimateOtherComponentPower(selected: CompatibilityCandidate[]): number {
+  const components = selected.map((product) => ({ product, type: resolveComponentType(product) }))
+  const mainboards = components.filter(({ type }) => type === 'MAINBOARD').map(({ product }) => product)
+  const ram = components.filter(({ type }) => type === 'RAM').map(({ product }) => product)
+  const storage = components.filter(({ type }) => type === 'STORAGE').map(({ product }) => product)
+  const coolers = components.filter(({ type }) => type === 'COOLER').map(({ product }) => product)
+  const cases = components.filter(({ type }) => type === 'CASE').map(({ product }) => product)
+
+  const motherboardPower = mainboards.length > 0
+    ? mainboards.reduce((sum, board) => sum + (getNumericExtra(board, ['powerDrawW', 'estimatedPowerW']) ?? MOTHERBOARD_POWER_WATTS), 0)
+    : MOTHERBOARD_POWER_WATTS
+  const ramPower = ram.length > 0
+    ? ram.reduce((sum, module) => {
+      const power = getNumericExtra(module, ['powerDrawW', 'estimatedPowerW'])
+      const moduleCount = Math.max(1, getNumericSpecification(module, 'modules') ?? 1)
+      return sum + (power ?? moduleCount * RAM_MODULE_POWER_WATTS)
+    }, 0)
+    : DEFAULT_RAM_POWER_WATTS
+  const storagePower = storage.length > 0
+    ? storage.reduce((sum, drive) => {
+      const power = getNumericExtra(drive, ['powerDrawW', 'estimatedPowerW'])
+      if (power !== undefined) return sum + power
+
+      const interfaceType = normalizeText(getSingleSpec(drive, 'storageInterface'))?.toLowerCase() ?? ''
+      const driveName = drive.name.toLowerCase()
+      const isHardDrive = (getNumericSpecification(drive, 'rpm') ?? 0) > 0 || /\bhdd\b|hard drive/.test(driveName)
+      if (isHardDrive) return sum + HDD_POWER_WATTS
+      return sum + (interfaceType.includes('nvme') ? NVME_POWER_WATTS : SSD_POWER_WATTS)
+    }, 0)
+    : DEFAULT_STORAGE_POWER_WATTS
+  const coolerPower = coolers.length > 0
+    ? coolers.reduce((sum, cooler) => {
+      const power = getNumericExtra(cooler, ['powerDrawW', 'estimatedPowerW'])
+      if (power !== undefined) return sum + power
+      return sum + (/\baio\b|liquid|water cooling|pump/i.test(cooler.name) ? AIO_POWER_WATTS : AIR_COOLER_POWER_WATTS)
+    }, 0)
+    : AIR_COOLER_POWER_WATTS
+  const caseFanPower = cases.length > 0
+    ? cases.reduce((sum, caseProduct) => {
+      const fanCount = getNumericExtra(caseProduct, ['caseFanCount', 'fanCount'])
+      return sum + (fanCount === undefined
+        ? DEFAULT_CASE_FAN_POWER_WATTS
+        : Math.min(fanCount, 20) * CASE_FAN_POWER_WATTS)
+    }, 0)
+    : DEFAULT_CASE_FAN_POWER_WATTS
+
+  return motherboardPower + ramPower + storagePower + coolerPower + caseFanPower
+}
+
+function roundUpToStandardPsu(watts: number): number {
+  return STANDARD_PSU_WATTAGES.find((standardWattage) => standardWattage >= watts)
+    ?? Math.ceil(watts / 100) * 100
+}
+
+function calculateRecommendedPsu(
+  estimatedPower: number,
+  vendorMinimumSystemPower: number,
+): number {
+  if (estimatedPower <= 0) return 0
+
+  const designPower = Math.ceil(estimatedPower * PSU_DESIGN_MARGIN_RATIO)
+  const sizingPower = Math.max(designPower, vendorMinimumSystemPower)
+  return roundUpToStandardPsu(sizingPower)
+}
 
 export function evaluateCompatibility(selected: CompatibilityCandidate[]): CompatibilityResult {
   const components = selected.map((product) => {
@@ -346,7 +506,7 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
 
   for (const component of components) {
     if (Object.keys(component.specifications).length === 0) {
-      warnings.push(`${component.name} has no specification data available for compatibility checks.`)
+      warnings.push(`${component.name}: chưa có dữ liệu thông số để kiểm tra tương thích.`)
     }
   }
 
@@ -363,7 +523,7 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     const cpuSocket = normalizeText(getSingleSpec(cpu, 'socket'))
     const mbSocket = normalizeText(getSingleSpec(mainboard, 'socket'))
     if (!compareSocket(cpuSocket, mbSocket)) {
-      errors.push(`CPU socket (${cpuSocket ?? 'unknown'}) is incompatible with motherboard socket (${mbSocket ?? 'unknown'})`)
+      errors.push(`Socket CPU (${cpuSocket ?? 'chưa rõ'}) không tương thích với socket mainboard (${mbSocket ?? 'chưa rõ'}).`)
     }
   }
 
@@ -371,19 +531,19 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     const mainboardRamType = normalizeText(getSingleSpec(mainboard, 'ramType'))
     const ramTypes = ramProducts.map((ram) => normalizeText(getSingleSpec(ram, 'type')))
     if (mainboardRamType && ramTypes.some((ramType) => ramType && parseComparableText(ramType) !== parseComparableText(mainboardRamType))) {
-      errors.push(`Mainboard RAM type (${mainboardRamType}) is incompatible with selected RAM type(s)`)
+      errors.push(`Loại RAM của mainboard (${mainboardRamType}) không tương thích với RAM đã chọn.`)
     }
 
     const mainboardRamSlots = asNumber(getSingleSpec(mainboard, 'ramSlots'))
     const ramModuleCount = ramProducts.reduce((sum, ram) => sum + (asNumber(getSingleSpec(ram, 'modules')) ?? 1), 0)
     if (typeof mainboardRamSlots === 'number' && ramModuleCount > mainboardRamSlots) {
-      errors.push(`Selected RAM modules (${ramModuleCount}) exceed the motherboard RAM slots (${mainboardRamSlots})`)
+      errors.push(`Số module RAM đã chọn (${ramModuleCount}) vượt quá số khe RAM của mainboard (${mainboardRamSlots}).`)
     }
 
     const mainboardMaxRam = asNumber(getSingleSpec(mainboard, 'maxRam'))
     const totalRamCapacity = ramProducts.reduce((sum, ram) => sum + (asNumber(getSingleSpec(ram, 'capacity')) ?? 0), 0)
     if (typeof mainboardMaxRam === 'number' && totalRamCapacity > mainboardMaxRam) {
-      errors.push(`Total RAM capacity (${totalRamCapacity} GB) exceeds motherboard max RAM (${mainboardMaxRam} GB)`) 
+      errors.push(`Tổng dung lượng RAM (${totalRamCapacity} GB) vượt quá mức tối đa mainboard hỗ trợ (${mainboardMaxRam} GB).`)
     }
   }
 
@@ -391,7 +551,7 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     const gpuLength = asNumber(getSingleSpec(gpu, 'length'))
     const caseGpuClearance = asNumber(getSingleSpec(caseProduct, 'gpuClearance'))
     if (typeof gpuLength === 'number' && typeof caseGpuClearance === 'number' && gpuLength > caseGpuClearance) {
-      errors.push(`GPU length (${gpuLength} mm) exceeds case GPU clearance (${caseGpuClearance} mm)`) 
+      errors.push(`GPU dài ${gpuLength} mm, vượt quá khoảng trống GPU của case (${caseGpuClearance} mm).`)
     }
   }
 
@@ -399,31 +559,47 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     const coolerHeight = asNumber(getSingleSpec(cooler, 'height'))
     const caseCoolerClearance = asNumber(getSingleSpec(caseProduct, 'cpuCoolerClearance'))
     if (typeof coolerHeight === 'number' && typeof caseCoolerClearance === 'number' && coolerHeight > caseCoolerClearance) {
-      errors.push(`CPU cooler height (${coolerHeight} mm) exceeds case cooler clearance (${caseCoolerClearance} mm)`) 
+      errors.push(`Tản nhiệt CPU cao ${coolerHeight} mm, vượt quá khoảng trống tản nhiệt của case (${caseCoolerClearance} mm).`)
     }
   }
 
-  const cpuTdp = cpu ? asNumber(getSingleSpec(cpu, 'tdp')) ?? 0 : 0
-  const gpuPower = gpu ? asNumber(getSingleSpec(gpu, 'powerConsumption')) ?? 0 : 0
-  const estimatedPower = Math.ceil(cpuTdp + gpuPower + SYSTEM_OVERHEAD_WATTS)
-  const recommendedPSU = Math.ceil(estimatedPower * SAFETY_MARGIN_FACTOR)
+  const cpuPower = getCpuPowerEstimate(cpu, warnings)
+  const gpuReference = getGpuPowerReference(gpu)
+  const gpuPower = getGpuPowerEstimate(gpu, gpuReference, warnings)
+  const otherComponentPower = selected.length > 0 ? estimateOtherComponentPower(selected) : 0
+  const estimatedPower = Math.max(0, Math.ceil(cpuPower + gpuPower + otherComponentPower))
+  if (selected.length > 0) {
+    warnings.push('Công suất hệ thống là mức ước tính; một số linh kiện đang dùng giá trị dự phòng do thiếu dữ liệu theo model. Công suất thực tế thay đổi theo tải sử dụng.')
+  }
+  const vendorMinimumSystemPower = Math.max(
+    getNumericExtra(gpu, ['recommendedSystemPowerW', 'minimumSystemPowerW']) ?? 0,
+    gpuReference?.systemWatts ?? 0,
+  )
+  const designPower = Math.ceil(estimatedPower * PSU_DESIGN_MARGIN_RATIO)
+  const recommendedPSU = calculateRecommendedPsu(estimatedPower, vendorMinimumSystemPower)
+  if (selected.length > 0) {
+    warnings.push(`Công suất thiết kế sau dự phòng 30%: ${designPower} W.`)
+    if (vendorMinimumSystemPower > 0) {
+      warnings.push(`Mức tối thiểu do NVIDIA khuyến nghị: ${vendorMinimumSystemPower} W.`)
+    }
+  }
 
   if (psu) {
-    const psuWattage = asNumber(getSingleSpec(psu, 'wattage'))
+    const psuWattage = getNumericSpecification(psu, 'wattage')
     if (typeof psuWattage === 'number') {
       if (psuWattage < recommendedPSU) {
         const diff = recommendedPSU - psuWattage
         if (diff > 120) {
-          errors.push(`PSU wattage (${psuWattage} W) is below the recommended minimum (${recommendedPSU} W)`) 
+          errors.push(`Công suất PSU (${psuWattage} W) thấp hơn mức khuyến nghị (${recommendedPSU} W).`)
         } else {
-          warnings.push(`PSU wattage (${psuWattage} W) is slightly below the recommended minimum (${recommendedPSU} W); consider a stronger PSU`) 
+          warnings.push(`Công suất PSU (${psuWattage} W) hơi thấp hơn mức khuyến nghị (${recommendedPSU} W); nên cân nhắc PSU công suất cao hơn.`)
         }
       }
     } else {
-      warnings.push('PSU wattage is unavailable; power recommendation could not be fully verified.')
+      warnings.push('Chưa có dữ liệu công suất PSU; không thể xác minh đầy đủ mức nguồn khuyến nghị.')
     }
   } else if (estimatedPower > 0) {
-    warnings.push('No PSU selected; power recommendation is based on current components only.')
+    warnings.push('Chưa chọn PSU; mức công suất khuyến nghị được tính theo các linh kiện hiện có.')
   }
 
   const gpuPowerConnector = normalizeText(getSingleSpec(gpu, 'powerConnector'))
@@ -437,12 +613,12 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     const boardPcie = parsePcieVersion(normalizeText(getSingleSpec(mainboard, 'pcieVersion')))
     const gpuInterface = parsePcieVersion(normalizeText(getSingleSpec(gpu, 'interface')))
     if (typeof boardPcie === 'number' && typeof gpuInterface === 'number' && boardPcie !== gpuInterface) {
-      warnings.push(`PCIe generation differs between motherboard (${boardPcie}.0) and GPU (${gpuInterface}.0); compatibility is usually backward compatible but should be verified.`)
+      warnings.push(`Mainboard dùng PCIe ${boardPcie}.0, khác thế hệ với GPU (PCIe ${gpuInterface}.0). PCIe thường tương thích ngược, nhưng nên xác minh theo thiết bị cụ thể.`)
     }
   }
 
   if (selected.length === 0) {
-    warnings.push('No components selected.')
+    warnings.push('Chưa có linh kiện nào được chọn.')
   }
 
   const types = Array.from(new Set(components.map((component) => component.type)))
@@ -476,21 +652,21 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
 export async function checkCompatibility(configuration: { productIds: unknown }): Promise<CompatibilityResult> {
   const ids = configuration?.productIds
   if (!Array.isArray(ids)) {
-    serviceError(400, 'productIds must be an array')
+    serviceError(400, 'Danh sách mã sản phẩm không hợp lệ.')
   }
 
   if (ids.length === 0) {
-    serviceError(400, 'productIds cannot be empty')
+    serviceError(400, 'Vui lòng chọn ít nhất một linh kiện để kiểm tra tương thích.')
   }
 
   const uniqueIds = [...new Set(ids)]
   if (uniqueIds.length !== ids.length) {
-    serviceError(400, 'Duplicate productIds are not allowed')
+    serviceError(400, 'Danh sách linh kiện không được chứa sản phẩm trùng lặp.')
   }
 
   const normalizedIds = ids.filter((id) => typeof id === 'string' && id.trim().length > 0)
   if (normalizedIds.length !== ids.length) {
-    serviceError(400, 'productIds must contain valid strings')
+    serviceError(400, 'Mỗi mã sản phẩm phải là chuỗi hợp lệ.')
   }
 
   const products = await prisma.product.findMany({
@@ -505,12 +681,12 @@ export async function checkCompatibility(configuration: { productIds: unknown })
   const productMap = new Map(products.map((product) => [product.id, product]))
   const missingIds = normalizedIds.filter((id) => !productMap.has(id))
   if (missingIds.length > 0) {
-    serviceError(404, `Product not found: ${missingIds[0]}`)
+    serviceError(404, 'Không tìm thấy một hoặc nhiều sản phẩm đã chọn.')
   }
 
   const selected = normalizedIds.map((productId) => {
     const product = productMap.get(productId)
-    if (!product) serviceError(404, `Product not found: ${productId}`)
+    if (!product) serviceError(404, 'Không tìm thấy sản phẩm đã chọn.')
     return product
   })
 
