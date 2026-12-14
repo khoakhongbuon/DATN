@@ -37,6 +37,8 @@ export type AiProviderFailureLog = {
   providerCode: string | null
   requestId: string | null
   providerMessage?: string
+  model?: string
+  retryCount?: number
   durationMs: number
 }
 
@@ -48,8 +50,11 @@ export type AiChatDependencies = {
     messages: AiChatMessage[],
     model: string,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ) => Promise<string | null>
   requestTimeoutMs?: number
+  maxRetries?: number
+  retryDelayMs?: (attempt: number) => number
   logProviderError?: (event: AiProviderFailureLog) => void
 }
 
@@ -88,6 +93,9 @@ const MAX_HISTORY_ENTRY_LENGTH = 2000
 const MAX_HISTORY_TOTAL_LENGTH = 6000
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
 export const GEMINI_REQUEST_TIMEOUT_MS = 60_000
+const GEMINI_MAX_RETRIES = 2
+const GEMINI_RETRY_BASE_DELAY_MS = 600
+const GEMINI_RETRY_MAX_DELAY_MS = 4000
 const BUILD_ROLES: BuildRole[] = [
   'CPU', 'MAINBOARD', 'RAM', 'STORAGE', 'GPU', 'PSU', 'CASE', 'COOLER',
   'MONITOR', 'KEYBOARD', 'MOUSE',
@@ -198,8 +206,15 @@ class GeminiTimeoutError extends Error {
   }
 }
 
-function isTimeoutError(error: unknown): boolean {
-  if (error instanceof GeminiTimeoutError) return true
+function getProviderStatus(error: unknown): number | null {
+  if (!isRecord(error)) return null
+  if (typeof error.status === 'number') return error.status
+  if (typeof error.statusCode === 'number') return error.statusCode
+  return null
+}
+
+function isTimeoutError(error: unknown, signalAborted = false): boolean {
+  if (signalAborted || error instanceof GeminiTimeoutError) return true
   if (!isRecord(error)) return false
   const name = typeof error.name === 'string' ? error.name : ''
   const code = typeof error.code === 'string' ? error.code : ''
@@ -207,21 +222,75 @@ function isTimeoutError(error: unknown): boolean {
     name === 'AbortError'
     || name === 'TimeoutError'
     || name === 'APIConnectionTimeoutError'
+    || name === 'APIUserAbortError'
     || code === 'ETIMEDOUT'
     || code === 'UND_ERR_CONNECT_TIMEOUT'
   )
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function isRetryableProviderError(error: unknown, signalAborted: boolean): boolean {
+  if (signalAborted || error instanceof GeminiTimeoutError) return false
+  const status = getProviderStatus(error)
+  if (status !== null) {
+    if (status === 400 || status === 401 || status === 403 || status === 404) return false
+    return status === 408 || status === 429 || (status >= 500 && status <= 599)
+  }
+  if (!isRecord(error)) return false
+  const name = typeof error.name === 'string' ? error.name : ''
+  const code = typeof error.code === 'string' ? error.code : ''
+  const message = typeof error.message === 'string' ? error.message.toLowerCase() : ''
+  return (
+    name === 'APIConnectionError'
+    || name === 'APIConnectionTimeoutError'
+    || code === 'ECONNRESET'
+    || code === 'ECONNREFUSED'
+    || code === 'ENOTFOUND'
+    || code === 'ETIMEDOUT'
+    || code === 'UND_ERR_CONNECT_TIMEOUT'
+    || message.includes('fetch failed')
+  )
+}
+
+function computeRetryDelayMs(attempt: number): number {
+  const exponential = GEMINI_RETRY_BASE_DELAY_MS * Math.pow(2, attempt)
+  const jitter = Math.floor(Math.random() * 250)
+  return Math.min(exponential + jitter, GEMINI_RETRY_MAX_DELAY_MS)
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new GeminiTimeoutError(0))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new GeminiTimeoutError(0))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function withTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  controller = new AbortController(),
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
+      controller.abort()
       reject(new GeminiTimeoutError(timeoutMs))
     }, timeoutMs)
   })
 
   try {
-    return await Promise.race([promise, timeoutPromise])
+    return await Promise.race([operation(controller.signal), timeoutPromise])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
@@ -772,6 +841,16 @@ function toResponseProduct(product: ProductContext): AiProduct {
   }
 }
 
+function compactSpecification(spec: Record<string, unknown>): Record<string, unknown> {
+  const compacted: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(spec)) {
+    if (value !== null && value !== undefined) {
+      compacted[key] = value
+    }
+  }
+  return compacted
+}
+
 function buildPromptContext(products: ProductContext[]) {
   return products.map((product) => ({
     id: product.id,
@@ -782,15 +861,32 @@ function buildPromptContext(products: ProductContext[]) {
     stock: product.stock,
     category: product.category,
     brand: product.brand,
-    specifications: product.specifications,
+    specifications: product.specifications.map(compactSpecification),
   }))
+}
+
+const geminiClients = new Map<string, GoogleGenAI>()
+
+function getGeminiClient(apiKey: string): GoogleGenAI {
+  let client = geminiClients.get(apiKey)
+  if (!client) {
+    client = new GoogleGenAI({ apiKey })
+    geminiClients.set(apiKey, client)
+  }
+  return client
 }
 
 const defaultChatDependencies: AiChatDependencies = {
   findProductContext,
   recommendBuild,
-  async requestGeminiCompletion(apiKey, messages, model, timeoutMs = GEMINI_REQUEST_TIMEOUT_MS) {
-    const gemini = new GoogleGenAI({ apiKey })
+  async requestGeminiCompletion(
+    apiKey,
+    messages,
+    model,
+    timeoutMs = GEMINI_REQUEST_TIMEOUT_MS,
+    signal,
+  ) {
+    const gemini = getGeminiClient(apiKey)
     const systemInstruction = messages
       .filter((message) => message.role === 'system')
       .map((message) => message.content)
@@ -810,7 +906,11 @@ const defaultChatDependencies: AiChatDependencies = {
           schema: AI_RESPONSE_SCHEMA,
         },
       },
-      { timeout_ms: timeoutMs },
+      {
+        timeout_ms: timeoutMs,
+        retries: { strategy: 'none' },
+        ...(signal ? { fetch_options: { signal } } : {}),
+      },
     )
     return response.output_text?.trim() || null
   },
@@ -880,35 +980,78 @@ Trả duy nhất JSON theo response schema, gồm intent, message, recommendedPr
     completionMessages: AiChatMessage[],
   ): Promise<StructuredAiResponse> => {
     const timeoutMs = dependencies.requestTimeoutMs ?? GEMINI_REQUEST_TIMEOUT_MS
+    const maxRetries = dependencies.maxRetries ?? GEMINI_MAX_RETRIES
+    const controller = new AbortController()
+    const requestStartedAt = Date.now()
+    let retryCount = 0
     let rawContent: string | null
+
     try {
       rawContent = await withTimeout(
-        dependencies.requestGeminiCompletion(
-          geminiApiKey,
-          completionMessages,
-          geminiModel,
-          timeoutMs,
-        ),
+        async (signal) => {
+          while (true) {
+            try {
+              return await dependencies.requestGeminiCompletion(
+                geminiApiKey,
+                completionMessages,
+                geminiModel,
+                timeoutMs,
+                signal,
+              )
+            } catch (error) {
+              if (retryCount >= maxRetries || !isRetryableProviderError(error, signal.aborted)) {
+                throw error
+              }
+              const delayMs = dependencies.retryDelayMs
+                ? dependencies.retryDelayMs(retryCount)
+                : computeRetryDelayMs(retryCount)
+              const remainingMs = timeoutMs - (Date.now() - requestStartedAt)
+              if (remainingMs <= delayMs + 500) {
+                throw error
+              }
+              retryCount += 1
+              await sleepWithAbort(delayMs, signal)
+            }
+          }
+        },
         timeoutMs,
+        controller,
       )
     } catch (error) {
-      const timedOut = isTimeoutError(error)
+      const timedOut = isTimeoutError(error, controller.signal.aborted)
+      const providerDetails = getProviderErrorDetails(
+        error,
+        geminiApiKey,
+        completionMessages,
+        [message, ...history.map(({ content }) => content)],
+      )
+      const status = providerDetails.providerStatus
+      const category = timedOut
+        ? 'provider_timeout'
+        : status === 429
+          ? 'rate_limited'
+          : status === 401 || status === 403
+            ? 'provider_auth_failed'
+            : 'provider_failed'
+
       logProviderError({
-        category: timedOut ? 'provider_timeout' : 'provider_failed',
-        ...getProviderErrorDetails(
-          error,
-          geminiApiKey,
-          completionMessages,
-          [message, ...history.map(({ content }) => content)],
-        ),
+        category,
+        ...providerDetails,
+        model: geminiModel,
+        retryCount,
         durationMs: Date.now() - startedAt,
       })
-      aiError(
-        503,
-        timedOut
-          ? 'Hệ thống tư vấn AI phản hồi quá chậm. Vui lòng thử lại sau.'
-          : 'Dịch vụ tư vấn AI hiện không khả dụng. Vui lòng thử lại sau.',
-      )
+
+      if (timedOut) {
+        aiError(503, 'Hệ thống tư vấn AI phản hồi quá chậm. Vui lòng thử lại sau.')
+      }
+      if (status === 429) {
+        aiError(429, 'Hệ thống AI đang quá tải tạm thời. Vui lòng thử lại sau ít phút.')
+      }
+      if (status === 401 || status === 403) {
+        aiError(503, 'Dịch vụ tư vấn AI đang gặp sự cố cấu hình. Vui lòng thử lại sau.')
+      }
+      aiError(503, 'Dịch vụ tư vấn AI hiện không khả dụng. Vui lòng thử lại sau.')
     }
 
     if (!rawContent) {
@@ -919,6 +1062,8 @@ Trả duy nhất JSON theo response schema, gồm intent, message, recommendedPr
         providerType: null,
         providerCode: null,
         requestId: null,
+        model: geminiModel,
+        retryCount,
         durationMs: Date.now() - startedAt,
       })
       aiError(502, 'Dịch vụ AI không trả về nội dung tư vấn.')
@@ -933,6 +1078,8 @@ Trả duy nhất JSON theo response schema, gồm intent, message, recommendedPr
         providerType: null,
         providerCode: null,
         requestId: null,
+        model: geminiModel,
+        retryCount,
         durationMs: Date.now() - startedAt,
       })
       aiError(502, 'Dịch vụ AI không trả về dữ liệu tư vấn hợp lệ.')

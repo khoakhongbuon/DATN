@@ -130,6 +130,8 @@ function createDependencies(options: {
   requestGeminiCompletion?: ChatDependencies['requestGeminiCompletion']
   recommendBuild?: ChatDependencies['recommendBuild']
   requestTimeoutMs?: number
+  maxRetries?: number
+  retryDelayMs?: (attempt: number) => number
   logProviderError?: (event: LogEvent) => void
 } = {}): ChatDependencies {
   return {
@@ -139,6 +141,8 @@ function createDependencies(options: {
       ?? (async () => validResponse),
     recommendBuild: options.recommendBuild ?? (async () => recommendedBuild()),
     ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+    ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+    ...(options.retryDelayMs !== undefined ? { retryDelayMs: options.retryDelayMs } : {}),
     logProviderError: options.logProviderError ?? (() => undefined),
   }
 }
@@ -643,17 +647,21 @@ test('production Gemini error logs omit provider messages and keep the client re
   assert.equal(logs[0].providerStatus, 400)
 })
 
-test('Gemini timeout aborts hanging requests with 503 and logs safely without secrets', async () => {
+test('Gemini timeout aborts AbortSignal and returns 503 safely without secrets', async () => {
   const chat = await loadChat()
   const secret = 'gemini-secret-token'
   process.env.GEMINI_API_KEY = secret
   process.env.NODE_ENV = 'production'
   const logs: LogEvent[] = []
+  let observedSignal: AbortSignal | undefined
 
   await assert.rejects(
     chat('Tư vấn CPU', createDependencies({
       requestTimeoutMs: 25,
-      requestGeminiCompletion: () => new Promise(() => undefined),
+      requestGeminiCompletion: (_key, _msgs, _model, _timeout, signal) => {
+        observedSignal = signal
+        return new Promise(() => undefined)
+      },
       logProviderError: (event) => logs.push(event),
     })),
     (error: unknown) => hasErrorStatus(
@@ -663,22 +671,29 @@ test('Gemini timeout aborts hanging requests with 503 and logs safely without se
     ),
   )
 
+  assert.equal(observedSignal?.aborted, true)
   assert.equal(logs.length, 1)
   assert.equal(logs[0].category, 'provider_timeout')
   assert.equal(logs[0].errorType, 'GeminiTimeoutError')
+  assert.equal(logs[0].model, 'gemini-3.5-flash-lite')
+  assert.equal(logs[0].retryCount, 0)
   assert.equal(logs[0].providerMessage, undefined)
   assert.equal(JSON.stringify(logs).includes(secret), false)
 })
 
-test('upstream Gemini rate limit or abort timeout errors return 503 safely', async () => {
+test('upstream Gemini 429 retries up to maxRetries then returns 429 with rate_limited log', async () => {
   const chat = await loadChat()
   process.env.GEMINI_API_KEY = 'gemini-secret-token'
   process.env.NODE_ENV = 'production'
   const logs: LogEvent[] = []
+  let attempts = 0
 
   await assert.rejects(
     chat('Tư vấn GPU', createDependencies({
+      maxRetries: 2,
+      retryDelayMs: () => 0,
       requestGeminiCompletion: async () => {
+        attempts += 1
         const error = new Error('429 Resource exhausted')
         error.name = 'RateLimitError'
         Object.assign(error, { status: 429, code: 'RESOURCE_EXHAUSTED' })
@@ -688,14 +703,169 @@ test('upstream Gemini rate limit or abort timeout errors return 503 safely', asy
     })),
     (error: unknown) => hasErrorStatus(
       error,
-      503,
-      'Dịch vụ tư vấn AI hiện không khả dụng. Vui lòng thử lại sau.',
+      429,
+      'Hệ thống AI đang quá tải tạm thời. Vui lòng thử lại sau ít phút.',
     ),
   )
 
-  assert.equal(logs[0].category, 'provider_failed')
+  assert.equal(attempts, 3)
+  assert.equal(logs[0].category, 'rate_limited')
   assert.equal(logs[0].providerStatus, 429)
   assert.equal(logs[0].providerCode, 'RESOURCE_EXHAUSTED')
+  assert.equal(logs[0].retryCount, 2)
+  assert.equal(logs[0].model, 'gemini-3.5-flash-lite')
+})
+
+test('transient 429 recovers on retry and succeeds without logging failure', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'gemini-secret-token'
+  const logs: LogEvent[] = []
+  let attempts = 0
+
+  const result = await chat('Tư vấn CPU', createDependencies({
+    products: [product],
+    maxRetries: 2,
+    retryDelayMs: () => 0,
+    requestGeminiCompletion: async () => {
+      attempts += 1
+      if (attempts < 2) {
+        const error = new Error('429 Rate limit')
+        error.name = 'RateLimitError'
+        Object.assign(error, { status: 429 })
+        throw error
+      }
+      return validResponse
+    },
+    logProviderError: (event) => logs.push(event),
+  }))
+
+  assert.equal(attempts, 2)
+  assert.equal(logs.length, 0)
+  assert.equal(result.message, 'Tôi đề xuất AMD Ryzen 7 9800X3D.')
+})
+
+test('transient 503 recovers on retry and succeeds without logging failure', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'gemini-secret-token'
+  const logs: LogEvent[] = []
+  let attempts = 0
+
+  const result = await chat('Tư vấn GPU', createDependencies({
+    products: [product],
+    maxRetries: 2,
+    retryDelayMs: () => 0,
+    requestGeminiCompletion: async () => {
+      attempts += 1
+      if (attempts < 2) {
+        const error = new Error('503 Service Unavailable')
+        error.name = 'InternalServerError'
+        Object.assign(error, { status: 503 })
+        throw error
+      }
+      return validResponse
+    },
+    logProviderError: (event) => logs.push(event),
+  }))
+
+  assert.equal(attempts, 2)
+  assert.equal(logs.length, 0)
+  assert.equal(result.message, 'Tôi đề xuất AMD Ryzen 7 9800X3D.')
+})
+
+test('401 authentication errors never retry and return 503 configuration message', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'invalid-gemini-key'
+  process.env.NODE_ENV = 'production'
+  const logs: LogEvent[] = []
+  let attempts = 0
+
+  await assert.rejects(
+    chat('Tư vấn RAM', createDependencies({
+      maxRetries: 2,
+      retryDelayMs: () => 0,
+      requestGeminiCompletion: async () => {
+        attempts += 1
+        const error = new Error('API key not valid')
+        error.name = 'AuthenticationError'
+        Object.assign(error, { status: 401 })
+        throw error
+      },
+      logProviderError: (event) => logs.push(event),
+    })),
+    (error: unknown) => hasErrorStatus(
+      error,
+      503,
+      'Dịch vụ tư vấn AI đang gặp sự cố cấu hình. Vui lòng thử lại sau.',
+    ),
+  )
+
+  assert.equal(attempts, 1)
+  assert.equal(logs[0].category, 'provider_auth_failed')
+  assert.equal(logs[0].retryCount, 0)
+  assert.equal(logs[0].providerStatus, 401)
+})
+
+test('403 permission errors never retry and return 503 configuration message', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'restricted-gemini-key'
+  process.env.NODE_ENV = 'production'
+  const logs: LogEvent[] = []
+  let attempts = 0
+
+  await assert.rejects(
+    chat('Tư vấn RAM', createDependencies({
+      maxRetries: 2,
+      retryDelayMs: () => 0,
+      requestGeminiCompletion: async () => {
+        attempts += 1
+        const error = new Error('Permission denied')
+        error.name = 'PermissionDeniedError'
+        Object.assign(error, { status: 403 })
+        throw error
+      },
+      logProviderError: (event) => logs.push(event),
+    })),
+    (error: unknown) => hasErrorStatus(
+      error,
+      503,
+      'Dịch vụ tư vấn AI đang gặp sự cố cấu hình. Vui lòng thử lại sau.',
+    ),
+  )
+
+  assert.equal(attempts, 1)
+  assert.equal(logs[0].category, 'provider_auth_failed')
+  assert.equal(logs[0].errorType, 'PermissionDeniedError')
+  assert.equal(logs[0].retryCount, 0)
+  assert.equal(logs[0].providerStatus, 403)
+  assert.equal(logs[0].model, 'gemini-3.5-flash-lite')
+})
+
+test('buildPromptContext strips null and undefined specification fields while keeping real values', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'test-gemini-key'
+  let capturedPrompt = ''
+
+  await chat('Tư vấn CPU AM5', createDependencies({
+    products: [{
+      ...product,
+      specifications: [{
+        productType: 'CPU',
+        socket: 'AM5',
+        cores: 8,
+        vram: null,
+        wattage: undefined,
+      }],
+    }],
+    requestGeminiCompletion: async (_key, messages) => {
+      capturedPrompt = messages[1].content
+      return validResponse
+    },
+  }))
+
+  assert.equal(capturedPrompt.includes('"socket":"AM5"'), true)
+  assert.equal(capturedPrompt.includes('"cores":8'), true)
+  assert.equal(capturedPrompt.includes('"vram":null'), false)
+  assert.equal(capturedPrompt.includes('wattage'), false)
 })
 
 test.after(() => {

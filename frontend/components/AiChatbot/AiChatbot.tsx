@@ -3,6 +3,9 @@ import ChatMessage, { TypingIndicator } from './ChatMessage'
 import type { AiChatResponse, ChatMessageItem } from './types'
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:4000'
+const FALLBACK_ERROR_MESSAGE = 'Xin lỗi, hiện tại dịch vụ AI chưa khả dụng. Vui lòng thử lại sau.'
+
+class SafeChatError extends Error {}
 
 const INITIAL_MESSAGE: ChatMessageItem = {
   id: 'greeting',
@@ -96,14 +99,18 @@ export default function AiChatbot() {
       })
 
       if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as { message?: string; error?: string } | null
-        throw new Error(errorData?.message || errorData?.error || 'Dịch vụ AI phản hồi không hợp lệ.')
+        const errorData = (await response.json().catch(() => null)) as { message?: string } | null
+        const serverMessage = typeof errorData?.message === 'string' ? errorData.message.trim() : ''
+        if (serverMessage && response.status < 500 || (serverMessage && (response.status === 502 || response.status === 503))) {
+          throw new SafeChatError(serverMessage)
+        }
+        throw new Error(FALLBACK_ERROR_MESSAGE)
       }
 
       const data = (await response.json()) as AiChatResponse
 
       if (!data.success) {
-        throw new Error(data.message || 'Lỗi xử lý')
+        throw new SafeChatError(data.message?.trim() || FALLBACK_ERROR_MESSAGE)
       }
 
       const aiMessage: ChatMessageItem = {
@@ -116,11 +123,14 @@ export default function AiChatbot() {
       }
 
       setMessages((prev) => [...prev, aiMessage])
-    } catch {
+    } catch (error) {
+      const displayMessage = error instanceof SafeChatError && error.message
+        ? error.message
+        : FALLBACK_ERROR_MESSAGE
       const errorMessage: ChatMessageItem = {
         id: `err-${Date.now()}`,
         role: 'assistant',
-        content: 'Xin lỗi, hiện tại dịch vụ AI chưa khả dụng. Vui lòng thử lại sau.',
+        content: displayMessage,
         isError: true,
         failedPrompt: text,
         createdAt: Date.now(),
