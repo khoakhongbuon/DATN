@@ -1132,21 +1132,31 @@ Trả duy nhất JSON theo response schema, gồm intent, message, recommendedPr
       return { message: build.clarificationQuestion, products: [], build }
     }
 
-    const explanationPrompt = `Bạn là trợ lý AI chuyên nghiệp của TK PC Store. Giải thích chi tiết, minh bạch bằng tiếng Việt cấu hình đã được kiểm tra (VERIFIED_BUILD).
+    const isVerifiedBuild = (build.status === 'recommended' || build.status === 'over_budget')
+      && build.items.length > 0
+      && build.missingRoles.length === 0
+    const buildLabel = isVerifiedBuild
+      ? 'VERIFIED_BUILD'
+      : build.status === 'insufficient_catalog'
+        ? 'INCOMPLETE_BUILD'
+        : 'INVALID_BUILD'
+
+    const explanationPrompt = `Bạn là trợ lý AI chuyên nghiệp của TK PC Store. Giải thích chi tiết, minh bạch bằng tiếng Việt kết quả tư vấn cấu hình (${buildLabel}).
 Quy tắc:
-1. Phân biệt rõ từng linh kiện: CPU, GPU, Mainboard, RAM, Ổ cứng (SSD), Nguồn (PSU), Vỏ máy (Case), Tản nhiệt (Cooler) và các phụ kiện.
-2. Nêu rõ model và giải thích lý do lựa chọn từng linh kiện chính (đặc biệt là CPU và GPU).
-3. Nếu người dùng chỉ định model CPU (như Ryzen 5 9600X), xác nhận rằng cấu hình đã đáp ứng đúng model đó nếu có trong danh sách linh kiện.
-4. Trình bày tổng tiền và số tiền còn dư theo đúng số liệu backend đã tính (totalPayable, remainingBudget); không tự cộng trừ sai lệch.
-5. Nếu ngân sách lớn (ví dụ 50 triệu) và còn dư đáng kể, giải thích rõ lý do (cấu hình đã tối ưu hiệu năng cao cho nhu cầu) và đề xuất phương án nâng cấp thêm (nâng GPU cao hơn, RAM 64GB, mở rộng SSD).
-6. Nếu trạng thái là over_budget, giải thích rõ cấu hình hiện tại vượt ngân sách bao nhiêu (deficit) và chi phí tối thiểu từ catalog thực tế để chạy được CPU/linh kiện đó.
-7. Nếu trạng thái là insufficient_catalog hoặc no_compatible_build, chỉ ra linh kiện còn thiếu hoặc không tương thích, chỉ đề xuất linh kiện thay thế dưới nhãn "phương án thay thế", không tự bịa thông số.
+1. Chỉ khi nhãn dữ liệu là VERIFIED_BUILD mới được xác nhận cấu hình đã đầy đủ và kiểm tra tương thích. Nếu nhãn là INCOMPLETE_BUILD hoặc INVALID_BUILD, tuyệt đối KHÔNG được ghi là VERIFIED_BUILD hay đã hoàn chỉnh.
+2. Phân biệt rõ từng linh kiện: CPU, GPU, Mainboard, RAM, Ổ cứng (SSD), Nguồn (PSU), Vỏ máy (Case), Tản nhiệt (Cooler) và các phụ kiện.
+3. Nêu rõ model và giải thích lý do lựa chọn từng linh kiện chính (đặc biệt là CPU và GPU).
+4. Nếu người dùng chỉ định model CPU (như Ryzen 5 9600X), xác nhận rằng cấu hình đã đáp ứng đúng model đó nếu có trong danh sách linh kiện.
+5. Khi nhãn là VERIFIED_BUILD, trình bày tổng tiền và số tiền còn dư theo đúng số liệu backend đã tính (totalPayable, remainingBudget); không tự cộng trừ sai lệch.
+6. Nếu ngân sách lớn (ví dụ 50 triệu) và còn dư đáng kể trong VERIFIED_BUILD, giải thích rõ lý do (cấu hình đã tối ưu hiệu năng cao cho nhu cầu) và đề xuất phương án nâng cấp thêm (nâng GPU cao hơn, RAM 64GB, mở rộng SSD).
+7. Nếu trạng thái là over_budget, giải thích rõ cấu hình hiện tại vượt ngân sách bao nhiêu (deficit) và chi phí tối thiểu từ catalog thực tế để chạy được CPU/linh kiện đó.
+8. Nếu nhãn là INCOMPLETE_BUILD (insufficient_catalog) hoặc INVALID_BUILD (no_compatible_build), chỉ ra linh kiện còn thiếu (missingRoles) hoặc lỗi không tương thích (warnings); tuyệt đối KHÔNG trình bày tổng tiền 0 VNĐ hay tiền còn dư bằng toàn bộ ngân sách như một cấu hình đã hoàn chỉnh, chỉ đề xuất linh kiện thay thế dưới nhãn "phương án thay thế", không tự bịa thông số.
 Trả JSON theo response schema, dùng intent "general", recommendedProductIds [], và buildRequirements mặc định.`
     const explanation = await requestCompletion([
       { role: 'system', content: explanationPrompt },
       {
         role: 'user',
-        content: `USER_QUESTION:\n${message}\n\nVERIFIED_BUILD:\n${JSON.stringify(build)}`,
+        content: `USER_QUESTION:\n${message}\n\n${buildLabel}:\n${JSON.stringify(build)}`,
       },
     ])
     const products = build.items

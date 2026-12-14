@@ -430,6 +430,56 @@ test('handles candidate with null price or negative price safely', async () => {
   assert.equal(result.status, 'insufficient_catalog')
 })
 
+test('resolveBuildRole prioritizes category over product name words like case or ram for Keyboard', async () => {
+  const { resolveBuildRole } = await import('./pc-build.service')
+  assert.equal(
+    resolveBuildRole({
+      name: 'Keychron Q1 Aluminum Case Program Keyboard',
+      category: { id: 'cat-kb', name: 'Keyboard', slug: 'keyboard' },
+      specifications: [],
+    }),
+    'KEYBOARD',
+  )
+  assert.equal(
+    resolveBuildRole({
+      name: 'Bàn phím cơ không dây',
+      category: { id: 'cat-kb-2', name: 'Keyboards', slug: 'keyboards' },
+      specifications: [],
+    }),
+    'KEYBOARD',
+  )
+})
+
+test('returns insufficient_catalog with zero remainingBudget when Keyboard is missing from catalog', async () => {
+  const withoutKeyboard = realisticCatalog().filter((c) => c.role !== 'KEYBOARD')
+  const result = await recommendBuild(
+    requirements({ budgetVnd: 50000000 }),
+    dependencies(withoutKeyboard),
+  )
+
+  assert.equal(result.status, 'insufficient_catalog')
+  assert.deepEqual(result.missingRoles, ['KEYBOARD'])
+  assert.equal(result.items.length, 0)
+  assert.equal(result.totalPayable, 0)
+  assert.equal(result.remainingBudget, 0)
+  assert.equal(result.withinBudget, false)
+})
+
+test('rejects inactive or out-of-stock Keyboard and reports insufficient_catalog', async () => {
+  const invalidKeyboardCatalog = realisticCatalog().map((c) =>
+    c.role === 'KEYBOARD' ? { ...c, isActive: false, stock: 0 } : c,
+  )
+  const result = await recommendBuild(
+    requirements({ budgetVnd: 50000000 }),
+    dependencies(invalidKeyboardCatalog),
+  )
+
+  assert.equal(result.status, 'insufficient_catalog')
+  assert.deepEqual(result.missingRoles, ['KEYBOARD'])
+  assert.equal(result.items.length, 0)
+  assert.equal(result.remainingBudget, 0)
+})
+
 after(() => {
   if (originalDatabaseUrl === undefined) {
     delete process.env.DATABASE_URL

@@ -118,7 +118,7 @@ const categoryTerms: Record<BuildRole, string[]> = {
   CASE: ['case', 'vo may', 'thung may'],
   COOLER: ['cpu cooler', 'cooler', 'heatsink', 'tan nhiet'],
   MONITOR: ['monitor', 'display', 'man hinh'],
-  KEYBOARD: ['keyboard', 'ban phim'],
+  KEYBOARD: ['keyboard', 'keyboards', 'ban phim'],
   MOUSE: ['mouse', 'chuot'],
 }
 
@@ -182,24 +182,38 @@ function specificationValue(
     : undefined
 }
 
-function resolveBuildRole(product: Pick<BuildCandidate, 'name' | 'category' | 'specifications'>): BuildRole | undefined {
+function matchesCategoryTerm(text: string, term: string): boolean {
+  const normTerm = normalizeText(term)
+  if (!normTerm) return false
+  const escaped = normTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`).test(text)
+}
+
+export function resolveBuildRole(product: Pick<BuildCandidate, 'name' | 'category' | 'specifications'>): BuildRole | undefined {
   const direct = normalizeText(specificationValue(product, 'productType')).replace(/\s/g, '')
   if (direct === 'cpu cooler' || direct === 'cpucooler') return 'COOLER'
   const directRole = direct.toUpperCase() as BuildRole
   if (DIRECT_ROLE_NAMES.has(directRole)) return directRole
 
-  const haystack = normalizeText([
-    product.category?.name ?? '',
-    product.category?.slug ?? '',
-    product.name,
-  ].join(' '))
   const searchOrder: BuildRole[] = [
     'COOLER', 'MAINBOARD', 'GPU', 'RAM', 'STORAGE', 'PSU',
     'CASE', 'MONITOR', 'KEYBOARD', 'MOUSE', 'CPU',
   ]
 
+  const categoryText = normalizeText([
+    product.category?.name ?? '',
+    product.category?.slug ?? '',
+  ].join(' '))
+  if (categoryText) {
+    const matchedByCategory = searchOrder.find((role) =>
+      categoryTerms[role].some((term) => matchesCategoryTerm(categoryText, term)),
+    )
+    if (matchedByCategory) return matchedByCategory
+  }
+
+  const nameText = normalizeText(product.name)
   return searchOrder.find((role) =>
-    categoryTerms[role].some((term) => haystack.includes(normalizeText(term))),
+    categoryTerms[role].some((term) => matchesCategoryTerm(nameText, term)),
   )
 }
 
@@ -526,8 +540,10 @@ function createResult(
 ): BuildRecommendation {
   const items = products.map((product) => makeLine(product, ownedIds.has(product.id)))
   const totals = summarizeBuild(items, budgetVnd)
-  const { totalListPrice, totalPayable, totalSavings, remainingBudget } = totals
-  const deficit = Math.max(0, totalPayable - budgetVnd)
+  const isCompleteBuild = status === 'recommended' || status === 'over_budget'
+  const { totalListPrice, totalPayable, totalSavings } = totals
+  const remainingBudget = isCompleteBuild ? totals.remainingBudget : 0
+  const deficit = isCompleteBuild ? Math.max(0, totalPayable - budgetVnd) : 0
 
   return {
     status,
@@ -922,7 +938,36 @@ export async function recommendBuild(
     )
   }
 
+  const missingFromChosen = requiredRolesIncludingOwned(requirements).filter(
+    (role) => !chosen.products.some((product) => product.role === role),
+  )
+  if (chosen.products.length === 0 || missingFromChosen.length > 0) {
+    return createResult(
+      'insufficient_catalog',
+      requirements.budgetVnd,
+      [],
+      ownedIds,
+      missingFromChosen,
+      [`Catalog hiện không có đủ sản phẩm còn bán cho: ${missingFromChosen.join(', ')}.`],
+      [],
+    )
+  }
+
   const compatibility = evaluateState(chosen.products, evaluate)
+  if (!compatibility.compatible) {
+    return createResult(
+      'no_compatible_build',
+      requirements.budgetVnd,
+      [],
+      ownedIds,
+      [],
+      compatibility.errors.length > 0
+        ? compatibility.errors
+        : ['Cấu hình được chọn không đạt kiểm tra tương thích.'],
+      [],
+    )
+  }
+
   const notes = getCompatibilityNotes(chosen.products, compatibility)
   const status = chosen.payable <= requirements.budgetVnd ? 'recommended' : 'over_budget'
 

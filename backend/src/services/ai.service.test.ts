@@ -504,6 +504,61 @@ test('PC build intent sends validated requirements to the backend and ignores mo
   assert.equal(callCount, 2)
 })
 
+test('PC build explanation labels incomplete builds as INCOMPLETE_BUILD instead of VERIFIED_BUILD', async () => {
+  const chat = await loadChat()
+  process.env.GEMINI_API_KEY = 'test-gemini-key'
+  let callCount = 0
+  let explanationMessages: Array<{ role: string; content: string }> = []
+  const incompleteBuild: BuildRecommendation = {
+    ...recommendedBuild(),
+    status: 'insufficient_catalog',
+    items: [],
+    totalListPrice: 0,
+    totalPayable: 0,
+    totalSavings: 0,
+    remainingBudget: 0,
+    withinBudget: false,
+    missingRoles: ['KEYBOARD'],
+    verified: [],
+    warnings: ['Catalog hiện không có đủ sản phẩm còn bán cho: KEYBOARD.'],
+  }
+
+  const result = await chat('Build PC 50 triệu', createDependencies({
+    recommendBuild: async () => incompleteBuild,
+    requestGeminiCompletion: async (_apiKey, messages) => {
+      callCount += 1
+      if (callCount === 1) {
+        return modelResponse({
+          intent: 'pc_build',
+          message: 'Đang kiểm tra catalog.',
+          recommendedProductIds: [],
+          buildRequirements: {
+            hasBudget: true,
+            budgetVnd: 50000000,
+            useCase: 'gaming',
+            useCaseDetail: '',
+            prioritizedRoles: [],
+            requestedRoles: [],
+            excludedRoles: [],
+            ownedComponents: [],
+          },
+        })
+      }
+      explanationMessages = messages
+      return modelResponse({
+        message: 'Catalog hiện thiếu bàn phím (KEYBOARD) nên chưa thể hoàn thiện cấu hình.',
+        recommendedProductIds: [],
+      })
+    },
+  }))
+
+  assert.equal(callCount, 2)
+  assert.equal(explanationMessages[1].content.includes('INCOMPLETE_BUILD:'), true)
+  assert.equal(explanationMessages[1].content.includes('VERIFIED_BUILD:'), false)
+  assert.equal(result.build?.status, 'insufficient_catalog')
+  assert.equal(result.products.length, 0)
+})
+
 test('build follow-up questions retain recent conversation context', async () => {
   const chat = await loadChat()
   process.env.GEMINI_API_KEY = 'test-gemini-key'
