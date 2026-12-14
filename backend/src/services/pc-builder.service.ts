@@ -290,6 +290,86 @@ function getSingleSpec(product: any, field: string): unknown {
   return extractSpec(product, field)
 }
 
+function parseFormFactorTokens(raw: string | undefined): string[] {
+  if (!raw) return []
+  return raw
+    .split(/[,;/|]+/)
+    .map((part) => part.trim().toLowerCase().replace(/\s+/g, ''))
+    .filter(Boolean)
+    .map((token) => {
+      if (token === 'matx' || token === 'microatx' || token === 'u-atx' || token === 'uatx') return 'micro-atx'
+      if (token === 'itx' || token === 'miniitx') return 'mini-itx'
+      if (token === 'eatx') return 'e-atx'
+      return token
+    })
+}
+
+export function extractMainboardChipset(mainboard: CompatibilityCandidate | undefined): string | undefined {
+  if (!mainboard) return undefined
+  const specChipset = normalizeText(getSingleSpec(mainboard, 'chipset'))
+  if (specChipset) return specChipset.toUpperCase()
+  const match = mainboard.name.match(/\b([ABHXZ]\d{3}M?)\b/i)
+  if (!match) return undefined
+  return match[1].toUpperCase().replace(/M$/, '')
+}
+
+export function cpuHasIntegratedGraphics(cpu: CompatibilityCandidate | undefined): boolean | undefined {
+  if (!cpu) return undefined
+  for (const spec of cpu.specifications ?? []) {
+    const extra = spec?.extra
+    if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+      const record = extra as Record<string, unknown>
+      if (typeof record.hasIgpu === 'boolean') return record.hasIgpu
+      if (typeof record.integratedGraphics === 'boolean') return record.integratedGraphics
+    }
+  }
+  const name = cpu.name
+  if (/\b(?:i[3579]|core\s+ultra\s+\d)\s*-?\d{4,5}[a-z]*f\b/i.test(name)) return false
+  if (/\bryzen\s+[3579]\s+(?:[1-5]\d{3}[a-z0-9]*|7400f|7500f)\b/i.test(name) && !/\b\d{4}g[te]?\b/i.test(name)) {
+    return false
+  }
+  if (/\b(?:i[3579]|core\s+ultra\s+\d|ryzen\s+[3579])\b/i.test(name)) return true
+  return undefined
+}
+
+const ENTRY_CHIPSETS = new Set(['H410', 'H510', 'H610', 'A320', 'A520'])
+
+export function evaluateCpuMainboardPowerDelivery(
+  cpu: CompatibilityCandidate | undefined,
+  mainboard: CompatibilityCandidate | undefined,
+): { status: 'compatible' | 'unverified' | 'incompatible'; reason?: string } {
+  if (!cpu || !mainboard) return { status: 'compatible' }
+  const cpuTdp = getNumericSpecification(cpu, 'tdp')
+  const maxCpuTdp = getNumericExtra(mainboard, ['maxCpuTdpW', 'vrmMaxTdpW'])
+  if (typeof cpuTdp === 'number' && typeof maxCpuTdp === 'number' && cpuTdp > maxCpuTdp) {
+    return {
+      status: 'incompatible',
+      reason: `Mainboard (${mainboard.name}) hỗ trợ tối đa TDP ${maxCpuTdp} W, thấp hơn mức TDP ${cpuTdp} W của ${cpu.name}.`,
+    }
+  }
+
+  const chipset = extractMainboardChipset(mainboard)
+  if (!chipset) {
+    return {
+      status: 'unverified',
+      reason: `Chưa rõ chipset/VRM của mainboard ${mainboard.name} để xác minh khả năng cấp điện cho ${cpu.name}.`,
+    }
+  }
+
+  const isHighPowerCpu =
+    (typeof cpuTdp === 'number' && cpuTdp >= 105)
+    || /\b(?:i[79]-?\d{4,5}k[fs]?|ryzen\s+9)\b/i.test(cpu.name)
+
+  if (ENTRY_CHIPSETS.has(chipset) && isHighPowerCpu) {
+    return {
+      status: 'incompatible',
+      reason: `Mainboard chipset ${chipset} (${mainboard.name}) có thiết kế VRM cơ bản, không phù hợp vận hành ổn định CPU công suất cao ${cpu.name}.`,
+    }
+  }
+
+  return { status: 'compatible' }
+}
+
 function compareSocket(cpuValue: string | undefined, mbValue: string | undefined): boolean {
   if (!cpuValue || !mbValue) return true
   return parseComparableText(cpuValue) === parseComparableText(mbValue)
@@ -525,6 +605,23 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     if (!compareSocket(cpuSocket, mbSocket)) {
       errors.push(`Socket CPU (${cpuSocket ?? 'chưa rõ'}) không tương thích với socket mainboard (${mbSocket ?? 'chưa rõ'}).`)
     }
+
+    const powerDelivery = evaluateCpuMainboardPowerDelivery(cpu, mainboard)
+    if (powerDelivery.status === 'incompatible' && powerDelivery.reason) {
+      warnings.push(powerDelivery.reason)
+    } else if (powerDelivery.status === 'unverified' && powerDelivery.reason) {
+      warnings.push(powerDelivery.reason)
+    }
+  }
+
+  if (mainboard && caseProduct) {
+    const boardForm = parseFormFactorTokens(normalizeText(getSingleSpec(mainboard, 'formFactor')))[0]
+    const caseSupport = parseFormFactorTokens(normalizeText(getSingleSpec(caseProduct, 'motherboardSupport')))
+    if (boardForm && caseSupport.length > 0 && !caseSupport.includes(boardForm)) {
+      errors.push(`Mainboard chuẩn ${normalizeText(getSingleSpec(mainboard, 'formFactor'))} không vừa với case (${normalizeText(getSingleSpec(caseProduct, 'motherboardSupport'))}).`)
+    } else if (!boardForm || caseSupport.length === 0) {
+      warnings.push('Chưa thể xác minh kích thước formFactor giữa mainboard và case do thiếu thông số.')
+    }
   }
 
   if (mainboard && ramProducts.length > 0) {
@@ -561,6 +658,28 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
     if (typeof coolerHeight === 'number' && typeof caseCoolerClearance === 'number' && coolerHeight > caseCoolerClearance) {
       errors.push(`Tản nhiệt CPU cao ${coolerHeight} mm, vượt quá khoảng trống tản nhiệt của case (${caseCoolerClearance} mm).`)
     }
+  }
+
+  if (cooler) {
+    const coolerSocketRaw = normalizeText(getSingleSpec(cooler, 'socket'))
+      ?? normalizeText(getSingleSpec(cooler, 'motherboardSupport'))
+    const targetSocket = normalizeText(getSingleSpec(cpu, 'socket'))
+      ?? normalizeText(getSingleSpec(mainboard, 'socket'))
+    if (!coolerSocketRaw) {
+      warnings.push('Chưa thể xác minh socket tản nhiệt CPU do thiếu dữ liệu hỗ trợ socket của tản nhiệt.')
+    } else if (targetSocket) {
+      const supported = coolerSocketRaw
+        .split(/[,;/|]+/)
+        .map((s) => parseComparableText(s))
+        .filter(Boolean)
+      if (supported.length > 0 && !supported.includes(parseComparableText(targetSocket))) {
+        errors.push(`Tản nhiệt CPU (${coolerSocketRaw}) không hỗ trợ socket ${targetSocket}.`)
+      }
+    }
+  }
+
+  if (cpu && !gpu && cpuHasIntegratedGraphics(cpu) === false) {
+    warnings.push(`CPU ${cpu.name} không có đồ họa tích hợp (iGPU) và cấu hình chưa có GPU rời.`)
   }
 
   const cpuPower = getCpuPowerEstimate(cpu, warnings)

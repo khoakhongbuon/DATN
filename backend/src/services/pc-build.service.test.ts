@@ -10,7 +10,7 @@ import type {
 const originalDatabaseUrl = process.env.DATABASE_URL
 process.env.DATABASE_URL = 'postgresql://localhost:5432/pc_store_unit_test'
 
-type CandidateSpec = Record<string, string | number | null>
+type CandidateSpec = Record<string, unknown>
 
 const categoryNames: Record<BuildRole, { name: string; slug: string; productType?: string }> = {
   CPU: { name: 'CPU', slug: 'cpu', productType: 'CPU' },
@@ -542,6 +542,196 @@ test('rejects inactive or out-of-stock Keyboard when user explicitly requests Ke
   assert.deepEqual(result.missingRoles, ['KEYBOARD'])
   assert.equal(result.items.length, 0)
   assert.equal(result.remainingBudget, 0)
+})
+
+function tieredMultiPlatformCatalog(): BuildCandidate[] {
+  return [
+    candidate('CPU', 'cpu-5600g', 2800000, { socket: 'AM4', cores: 6, threads: 12, boostClock: 4.4, tdp: 65 }, { name: 'AMD Ryzen 5 5600G' }),
+    candidate('CPU', 'cpu-10400f', 2390000, { socket: 'LGA1200', cores: 6, threads: 12, boostClock: 4.3, tdp: 65 }, { name: 'Intel Core i5-10400F' }),
+    candidate('CPU', 'cpu-13500', 5490000, { socket: 'LGA1700', cores: 14, threads: 20, boostClock: 4.8, tdp: 65 }, { name: 'Intel Core i5-13500' }),
+    candidate('CPU', 'cpu-14700k', 10390000, { socket: 'LGA1700', cores: 20, threads: 28, boostClock: 5.6, tdp: 125 }, { name: 'Intel Core i7-14700K' }),
+    candidate('CPU', 'cpu-5950x', 9190000, { socket: 'AM4', cores: 16, threads: 32, boostClock: 4.9, tdp: 105 }, { name: 'AMD Ryzen 9 5950X' }),
+
+    candidate('MAINBOARD', 'mb-h510', 1390000, { socket: 'LGA1200', ramType: 'DDR4', ramSlots: 2, maxRam: 64, formFactor: 'Micro-ATX' }, { name: 'ASUS Prime H510M-K' }),
+    candidate('MAINBOARD', 'mb-a520', 1150000, { socket: 'AM4', ramType: 'DDR4', ramSlots: 2, maxRam: 64, formFactor: 'Micro-ATX' }, { name: 'BIOSTAR A520MH 3.0' }),
+    candidate('MAINBOARD', 'mb-b550', 2890000, { socket: 'AM4', ramType: 'DDR4', ramSlots: 4, maxRam: 128, formFactor: 'Micro-ATX' }, { name: 'Gigabyte B550M AORUS ELITE' }),
+    candidate('MAINBOARD', 'mb-h610', 1890000, { socket: 'LGA1700', ramType: 'DDR4', ramSlots: 2, maxRam: 64, formFactor: 'Micro-ATX' }, { name: 'MSI PRO H610M-E DDR4' }),
+    candidate('MAINBOARD', 'mb-b760', 3290000, { socket: 'LGA1700', ramType: 'DDR4', ramSlots: 4, maxRam: 128, formFactor: 'Micro-ATX' }, { name: 'Gigabyte B760M GAMING PLUS' }),
+
+    candidate('RAM', 'ram-8', 490000, { type: 'DDR4', capacity: 8, modules: 1, speed: 3200 }, { name: 'Kingston Fury 8GB DDR4' }),
+    candidate('RAM', 'ram-16', 920000, { type: 'DDR4', capacity: 16, modules: 2, speed: 3200 }, { name: 'TeamGroup 16GB DDR4' }),
+    candidate('RAM', 'ram-32', 1790000, { type: 'DDR4', capacity: 32, modules: 2, speed: 3200 }, { name: 'Corsair Vengeance 32GB DDR4' }),
+
+    candidate('GPU', 'gpu-4060', 7690000, { vram: 8, length: 227, powerConsumption: 115, interface: 'PCIe 4.0', powerConnector: '1 x 8-pin' }, { name: 'ASUS Dual GeForce RTX 4060 OC 8GB' }),
+    candidate('GPU', 'gpu-4070tis', 22990000, { vram: 16, length: 308, powerConsumption: 285, interface: 'PCIe 4.0', powerConnector: '1 x 16-pin' }, { name: 'MSI GeForce RTX 4070 Ti SUPER Ventus 3X OC 16G' }),
+
+    candidate('STORAGE', 'ssd-500', 690000, { capacityGB: 500, storageInterface: 'NVMe' }),
+    candidate('STORAGE', 'ssd-1tb', 1350000, { capacityGB: 1000, storageInterface: 'NVMe' }),
+
+    candidate('PSU', 'psu-550', 1090000, { wattage: 550, connectors: '2 x 8-pin PCIe' }, { name: 'DeepCool PK550D 550W' }),
+    candidate('PSU', 'psu-650', 1290000, { wattage: 650, connectors: '2 x 8-pin PCIe' }, { name: 'Cooler Master MWE 650W' }),
+    candidate('PSU', 'psu-850', 2990000, { wattage: 850, connectors: '1 x 16-pin, 4 x 8-pin PCIe' }, { name: 'MSI MAG A850GL PCIE5 850W' }),
+
+    candidate('CASE', 'case-matx', 650000, { formFactor: 'Mini Tower', motherboardSupport: 'Micro-ATX, Mini-ITX', gpuClearance: 340, cpuCoolerClearance: 165 }),
+    candidate('COOLER', 'cooler-air', 490000, { height: 150, socket: 'LGA1700, AM4, AM5', tdp: 220 }),
+    candidate('MONITOR', 'mon-24', 1890000, {}),
+    candidate('KEYBOARD', 'kb-1', 165000, {}),
+    candidate('MOUSE', 'mouse-1', 219000, {}),
+  ]
+}
+
+test('prevents pairing i7-14700K with H610 at 20M budget and Ryzen 9 5950X with A520 at 30M budget', async () => {
+  const r20 = await recommendBuild(
+    requirements({ budgetVnd: 20000000, useCase: 'office' }),
+    dependencies(tieredMultiPlatformCatalog()),
+  )
+  const cpu20 = r20.items.find((i) => i.role === 'CPU')
+  const mb20 = r20.items.find((i) => i.role === 'MAINBOARD')
+  assert.equal(r20.status, 'recommended')
+  assert.equal(cpu20?.id === 'cpu-14700k' && mb20?.id === 'mb-h610', false)
+
+  const r30 = await recommendBuild(
+    requirements({ budgetVnd: 30000000, useCase: 'gaming' }),
+    dependencies(tieredMultiPlatformCatalog()),
+  )
+  const cpu30 = r30.items.find((i) => i.role === 'CPU')
+  const mb30 = r30.items.find((i) => i.role === 'MAINBOARD')
+  assert.equal(r30.status, 'recommended')
+  assert.equal(cpu30?.id === 'cpu-5950x' && mb30?.id === 'mb-a520', false)
+})
+
+test('office build without GPU never selects -F CPU and 40M RTX 4070 Ti SUPER never selects 550W PSU', async () => {
+  const office10 = await recommendBuild(
+    requirements({ budgetVnd: 10000000, useCase: 'office' }),
+    dependencies(tieredMultiPlatformCatalog()),
+  )
+  assert.equal(office10.status, 'recommended')
+  assert.notEqual(office10.items.find((i) => i.role === 'CPU')?.id, 'cpu-10400f')
+
+  const gaming40 = await recommendBuild(
+    requirements({ budgetVnd: 40000000, useCase: 'gaming', requiredGpuModel: 'RTX 4070 Ti SUPER' }),
+    dependencies(tieredMultiPlatformCatalog()),
+  )
+  assert.equal(gaming40.status, 'recommended')
+  assert.equal(gaming40.items.find((i) => i.role === 'PSU')?.id, 'psu-850')
+})
+
+test('21-scenario matrix (10M-50M across gaming, office, graphics) stays within budget with exact totals', async () => {
+  const budgets = [10000000, 15000000, 20000000, 25000000, 30000000, 40000000, 50000000]
+  const useCases = ['gaming', 'office', 'graphics']
+  const pool = tieredMultiPlatformCatalog()
+
+  for (const budgetVnd of budgets) {
+    for (const useCase of useCases) {
+      const res = await recommendBuild(
+        requirements({ budgetVnd, useCase }),
+        dependencies(pool),
+      )
+      assert.equal(res.status, 'recommended', `Expected recommended for ${budgetVnd} ${useCase}, got ${res.status}`)
+      assert.equal(res.withinBudget, true)
+      assert.equal(res.totalPayable, res.items.reduce((sum, i) => sum + i.appliedPrice, 0))
+      assert.equal(res.remainingBudget, budgetVnd - res.totalPayable)
+      assert.equal(res.items.some((i) => i.role === 'KEYBOARD'), false)
+      assert.equal(res.items.some((i) => i.role === 'MOUSE'), false)
+    }
+  }
+})
+
+function monitorAuditCatalog(): BuildCandidate[] {
+  const base = tieredMultiPlatformCatalog().filter((c) => c.role !== 'MONITOR')
+  return [
+    ...base,
+    candidate('MONITOR', 'mon-office-fhd', 1890000, {
+      extra: {
+        resolution: '1920 x 1080 (FHD)',
+        refreshRate: '100Hz',
+        panelType: 'IPS SuperClear',
+        screenSize: '24 inch',
+        ports: 'HDMI 1.4, VGA',
+        categoryUsage: 'Office / Study',
+      },
+    }, { name: 'ViewSonic VA2432-H FHD 100Hz' }),
+    candidate('MONITOR', 'mon-gaming-qhd', 4750000, {
+      extra: {
+        resolution: '2560 x 1440 (QHD)',
+        refreshRate: '180Hz',
+        panelType: 'Fast IPS',
+        screenSize: '27 inch',
+        ports: 'HDMI 2.0, DisplayPort 1.4',
+        categoryUsage: 'Esports Gaming',
+      },
+    }, { name: 'AOC Gaming Q27G4 2K QHD 180Hz' }),
+    candidate('MONITOR', 'mon-creator-qhd', 6890000, {
+      extra: {
+        resolution: '2560 x 1440 (QHD)',
+        refreshRate: '180Hz',
+        panelType: 'Rapid IPS Quantum Dot',
+        screenSize: '27 inch',
+        ports: '2x HDMI 2.0, DisplayPort 1.4a, Type-C 65W',
+        categoryUsage: 'Gaming / Creator',
+      },
+    }, { name: 'MSI MAG 274QRF QD E2 Quantum Dot' }),
+    candidate('MONITOR', 'mon-4k-flagship', 15490000, {
+      extra: {
+        resolution: '3840 x 2160 (4K UHD)',
+        refreshRate: '144Hz',
+        panelType: 'Super Speed IPS',
+        screenSize: '32 inch',
+        ports: '2x HDMI 2.1, DisplayPort 1.4, Type-C KVM',
+        categoryUsage: 'Flagship 4K',
+      },
+    }, { name: 'Gigabyte M32U 4K 144Hz' }),
+  ]
+}
+
+test('50M gaming pairs high-end GPU with QHD/4K gaming monitor instead of 1.89M FHD office display', async () => {
+  const res = await recommendBuild(
+    requirements({ budgetVnd: 50000000, useCase: 'gaming' }),
+    dependencies(monitorAuditCatalog()),
+  )
+  const mon = res.items.find((i) => i.role === 'MONITOR')
+  assert.equal(res.status, 'recommended')
+  assert.ok(mon)
+  assert.notEqual(mon.id, 'mon-office-fhd')
+  assert.ok(mon.id === 'mon-gaming-qhd' || mon.id === 'mon-creator-qhd' || mon.id === 'mon-4k-flagship')
+  assert.ok(res.warnings.some((w) => w.includes('FPS thực tế trong game')))
+})
+
+test('50M graphics prioritizes color-focused QHD/4K IPS monitor and 50M office avoids overkill 4K gaming monitor', async () => {
+  const graphics50 = await recommendBuild(
+    requirements({ budgetVnd: 50000000, useCase: 'graphics' }),
+    dependencies(monitorAuditCatalog()),
+  )
+  const gfxMon = graphics50.items.find((i) => i.role === 'MONITOR')
+  assert.equal(graphics50.status, 'recommended')
+  assert.ok(gfxMon)
+  assert.ok(gfxMon.id === 'mon-creator-qhd' || gfxMon.id === 'mon-4k-flagship')
+
+  const office50 = await recommendBuild(
+    requirements({ budgetVnd: 50000000, useCase: 'office' }),
+    dependencies(monitorAuditCatalog()),
+  )
+  const offMon = office50.items.find((i) => i.role === 'MONITOR')
+  assert.equal(office50.status, 'recommended')
+  assert.equal(offMon?.id, 'mon-office-fhd')
+})
+
+test('rejects 4K 144Hz monitor on iGPU office build and reports missing monitor cleanly', async () => {
+  const only4kForOffice = monitorAuditCatalog().filter((c) => c.role !== 'MONITOR' || c.id === 'mon-4k-flagship')
+  const incompatRes = await recommendBuild(
+    requirements({ budgetVnd: 25000000, useCase: 'office' }),
+    dependencies(only4kForOffice),
+  )
+  assert.equal(incompatRes.status, 'no_compatible_build')
+  assert.ok(incompatRes.warnings.some((w) => w.includes('4K')))
+
+  const noMonitor = monitorAuditCatalog().filter((c) => c.role !== 'MONITOR')
+  const missingRes = await recommendBuild(
+    requirements({ budgetVnd: 30000000, useCase: 'gaming' }),
+    dependencies(noMonitor),
+  )
+  assert.equal(missingRes.status, 'insufficient_catalog')
+  assert.deepEqual(missingRes.missingRoles, ['MONITOR'])
 })
 
 after(() => {

@@ -351,6 +351,40 @@ test('evaluates GPU and PSU connector compatibility accurately (Rule R9)', async
   )
 })
 
+test('rejects ATX mainboard inside a Micro-ATX only case', async () => {
+  const mbAtx = product('mb-atx', 'MAINBOARD', { socket: 'LGA1700', formFactor: 'ATX' })
+  const caseMatx = product('case-matx', 'CASE', { motherboardSupport: 'Micro-ATX, Mini-ITX' })
+  const result = await evaluateCompatibility([mbAtx, caseMatx])
+
+  assert.equal(result.compatible, false)
+  assert.ok(result.errors.some((e) => e.includes('ATX') && e.includes('không vừa')))
+})
+
+test('marks cooler without socket data as unverified and rejects mismatched cooler socket', async () => {
+  const cpuAm5 = product('cpu-am5', 'CPU', { socket: 'AM5', tdp: 65 })
+  const coolerMissingSocket = product('cooler-no-sock', 'COOLER', { height: 155 })
+  const unverifiedRes = await evaluateCompatibility([cpuAm5, coolerMissingSocket])
+  assert.equal(unverifiedRes.compatible, true)
+  assert.ok(unverifiedRes.warnings.some((w) => w.includes('socket tản nhiệt CPU')))
+
+  const coolerIntelOnly = product('cooler-lga1700', 'COOLER', { height: 155, socket: 'LGA1700' })
+  const mismatchRes = await evaluateCompatibility([cpuAm5, coolerIntelOnly])
+  assert.equal(mismatchRes.compatible, false)
+  assert.ok(mismatchRes.errors.some((e) => e.includes('không hỗ trợ socket AM5')))
+})
+
+test('evaluates CPU and Mainboard power delivery by CPU TDP and chipset instead of blanket-banning H610', async () => {
+  const { evaluateCpuMainboardPowerDelivery } = await import('./pc-builder.service')
+  const i7K = { ...product('cpu-14700k', 'CPU', { socket: 'LGA1700', tdp: 125 }), name: 'Intel Core i7-14700K' }
+  const i5NonK = { ...product('cpu-12400', 'CPU', { socket: 'LGA1700', tdp: 65 }), name: 'Intel Core i5-12400' }
+  const h610 = { ...product('mb-h610', 'MAINBOARD', { socket: 'LGA1700', ramType: 'DDR4' }), name: 'MSI PRO H610M-E DDR4' }
+  const b760 = { ...product('mb-b760', 'MAINBOARD', { socket: 'LGA1700', ramType: 'DDR4' }), name: 'MSI MAG B760M MORTAR' }
+
+  assert.equal(evaluateCpuMainboardPowerDelivery(i7K, h610).status, 'incompatible')
+  assert.equal(evaluateCpuMainboardPowerDelivery(i7K, b760).status, 'compatible')
+  assert.equal(evaluateCpuMainboardPowerDelivery(i5NonK, h610).status, 'compatible')
+})
+
 after(() => {
   if (originalDatabaseUrl === undefined) {
     delete process.env.DATABASE_URL

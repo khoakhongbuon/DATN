@@ -1,6 +1,8 @@
 import prisma from '../config/prisma'
 import {
+  cpuHasIntegratedGraphics,
   evaluateCompatibility,
+  evaluateCpuMainboardPowerDelivery,
   type CompatibilityCandidate,
   type CompatibilityResult,
 } from './pc-builder.service'
@@ -100,7 +102,7 @@ export type BuildDependencies = {
 }
 
 const MAX_DATABASE_CANDIDATES_PER_ROLE = 120
-const MAX_CANDIDATES_PER_ROLE = 18
+const MAX_CANDIDATES_PER_ROLE = 20
 const MAX_BUILD_STATES = 96
 const CORE_ROLES: BuildRole[] = ['CPU', 'MAINBOARD', 'RAM', 'STORAGE', 'PSU', 'CASE']
 const DEFAULT_PERIPHERAL_ROLES: BuildRole[] = ['MONITOR']
@@ -308,6 +310,178 @@ function requiredRolesIncludingOwned(requirements: BuildRequirements): BuildRole
   ])]
 }
 
+type MonitorSpecs = {
+  resolutionTier?: '4K' | 'QHD' | 'FHD'
+  refreshRateHz?: number
+  panelType: string
+  isIps: boolean
+  isOled: boolean
+  hasColorFocus: boolean
+  screenInches?: number
+  ports: string
+  categoryUsage: string
+  hasDigitalPort: boolean
+  supportsHighBandwidth4k: boolean
+}
+
+function parseMonitorSpecs(monitor: BuildCandidate): MonitorSpecs {
+  const extraRaw = specificationValue(monitor, 'extra')
+  const extra = extraRaw && typeof extraRaw === 'object' && !Array.isArray(extraRaw)
+    ? (extraRaw as Record<string, unknown>)
+    : {}
+
+  const resolutionRaw = typeof extra.resolution === 'string' ? extra.resolution : ''
+  let resolutionTier: MonitorSpecs['resolutionTier']
+  if (/\b(?:4k|uhd|3840)\b/i.test(resolutionRaw)) resolutionTier = '4K'
+  else if (/\b(?:qhd|2k|2560|1440)\b/i.test(resolutionRaw)) resolutionTier = 'QHD'
+  else if (/\b(?:fhd|1920|1080)\b/i.test(resolutionRaw)) resolutionTier = 'FHD'
+
+  const refreshRaw = typeof extra.refreshRate === 'string'
+    ? extra.refreshRate
+    : typeof extra.refreshRate === 'number'
+      ? String(extra.refreshRate)
+      : ''
+  const hzMatch = refreshRaw.match(/(\d{2,3})/)
+  const refreshRateHz = hzMatch ? Number(hzMatch[1]) : undefined
+
+  const panelType = typeof extra.panelType === 'string' ? extra.panelType : ''
+  const categoryUsage = typeof extra.categoryUsage === 'string' ? extra.categoryUsage : ''
+  const ports = typeof extra.ports === 'string' ? extra.ports : ''
+  const sizeRaw = typeof extra.screenSize === 'string' ? extra.screenSize : ''
+  const sizeMatch = sizeRaw.match(/(\d{2}(?:\.\d+)?)/)
+  const screenInches = sizeMatch ? Number(sizeMatch[1]) : undefined
+
+  const isOled = /oled/i.test(panelType)
+  const isIps = /ips/i.test(panelType) || isOled
+  const hasColorFocus = /quantum\s*dot|oled|creator|work|productivity|type-c|kvm/i.test(
+    `${panelType} ${categoryUsage} ${ports}`,
+  )
+  const hasDigitalPort = ports === '' || /hdmi|displayport|dp\b|type-c|usb-c/i.test(ports)
+  const supportsHighBandwidth4k = ports === '' || /hdmi\s*2\.1|displayport\s*1\.[45]|dp\s*1\.[45]|type-c/i.test(ports)
+
+  return {
+    resolutionTier,
+    refreshRateHz,
+    panelType,
+    isIps,
+    isOled,
+    hasColorFocus,
+    screenInches,
+    ports,
+    categoryUsage,
+    hasDigitalPort,
+    supportsHighBandwidth4k,
+  }
+}
+
+function getGpuTierInfo(gpu: BuildCandidate | undefined): { hasDiscrete: boolean; vramGb: number; isHighEnd: boolean; isMidPlus: boolean } {
+  if (!gpu) return { hasDiscrete: false, vramGb: 0, isHighEnd: false, isMidPlus: false }
+  const vramVal = specificationValue(gpu, 'vram')
+  const vramGb = typeof vramVal === 'number' && Number.isFinite(vramVal) ? vramVal : 0
+  const name = gpu.name
+  const isHighEnd = vramGb >= 12 || /\b(?:4070|4080|4090|5070|5080|5090|7800\s*xt|7900)\b/i.test(name)
+  const isMidPlus = isHighEnd || vramGb >= 8 || /\b(?:4060\s*ti|5060\s*ti)\b/i.test(name)
+  return { hasDiscrete: true, vramGb, isHighEnd, isMidPlus }
+}
+
+function isMonitorCompatibleWithGpu(
+  monitor: BuildCandidate,
+  gpu: BuildCandidate | undefined,
+  requirements: BuildRequirements,
+): { compatible: boolean; reason?: string } {
+  const specs = parseMonitorSpecs(monitor)
+  if (!specs.hasDigitalPort && gpu) {
+    return { compatible: false, reason: `Màn hình ${monitor.name} thiếu cổng kết nối số (HDMI/DisplayPort) cho card đồ họa rời.` }
+  }
+  const gpuInfo = getGpuTierInfo(gpu)
+  if (specs.resolutionTier === '4K' && (specs.refreshRateHz ?? 0) >= 120) {
+    if (!specs.supportsHighBandwidth4k) {
+      return { compatible: false, reason: `Màn hình ${monitor.name} không có cổng HDMI 2.1 hoặc DisplayPort 1.4 để xuất 4K tần số quét cao.` }
+    }
+    if (!gpuInfo.hasDiscrete || (!gpuInfo.isHighEnd && requirements.useCase.toLowerCase().includes('gaming'))) {
+      return { compatible: false, reason: `GPU hiện tại chưa phù hợp để kéo màn hình 4K ${specs.refreshRateHz}Hz (${monitor.name}).` }
+    }
+  }
+  return { compatible: true }
+}
+
+function scoreMonitorCandidate(
+  monitor: BuildCandidate,
+  gpu: BuildCandidate | undefined,
+  requirements: BuildRequirements,
+): number {
+  const specs = parseMonitorSpecs(monitor)
+  const gpuInfo = getGpuTierInfo(gpu)
+  const useCase = normalizeText(requirements.useCase)
+  const isOffice = useCase.includes('office')
+  const isGraphics = useCase.includes('graphics') || useCase.includes('do hoa')
+  const isGaming = /\b(gaming|choi game)\b/.test(useCase)
+  const budget = requirements.budgetVnd
+
+  let score = 2
+
+  if (isOffice) {
+    if (specs.isIps) score += 14
+    if (/office|study|productivity|eye\s*care/i.test(`${specs.categoryUsage} ${monitor.name}`)) score += 12
+    if (specs.screenInches && specs.screenInches >= 24 && specs.screenInches <= 27) score += 6
+    if (specs.resolutionTier === '4K' || (specs.refreshRateHz ?? 0) >= 180 || productPrice(monitor) > 7000000) {
+      score -= 30
+    }
+    return score
+  }
+
+  if (isGraphics) {
+    if (specs.isIps) score += 18
+    if (specs.hasColorFocus) score += 26
+    if (specs.screenInches && specs.screenInches >= 27) score += 8
+    if (budget >= 40000000) {
+      if (specs.resolutionTier === '4K' && (gpuInfo.isHighEnd || gpuInfo.vramGb >= 12)) score += 45
+      else if (specs.resolutionTier === 'QHD') score += 38
+      else if (specs.resolutionTier === 'FHD') score -= 25
+    } else if (budget >= 25000000) {
+      if (specs.resolutionTier === 'QHD') score += 36
+      else if (specs.resolutionTier === 'FHD') score -= 18
+      else if (specs.resolutionTier === '4K') score -= 10
+    } else {
+      if (specs.resolutionTier === 'FHD' && specs.isIps) score += 18
+    }
+    return score
+  }
+
+  // Gaming or general performance build
+  if (isGaming || !isOffice) {
+    if (specs.isOled) score += 14
+    else if (specs.isIps) score += 10
+    else if (/va/i.test(specs.panelType)) score += 3
+
+    if (/gaming|esports/i.test(specs.categoryUsage)) score += 6
+
+    if (budget >= 35000000) {
+      if (specs.resolutionTier === 'QHD') score += 45
+      else if (specs.resolutionTier === '4K') score += gpuInfo.isHighEnd && budget >= 48000000 ? 48 : -15
+      else if (specs.resolutionTier === 'FHD') score -= gpuInfo.isMidPlus ? 30 : 10
+
+      if ((specs.refreshRateHz ?? 0) >= 144 && (specs.refreshRateHz ?? 0) <= 200) score += 26
+      else if ((specs.refreshRateHz ?? 0) > 200) score += 20
+      else if ((specs.refreshRateHz ?? 0) <= 100) score -= 18
+    } else if (budget >= 24000000) {
+      if (specs.resolutionTier === 'QHD') score += 38
+      else if (specs.resolutionTier === 'FHD' && (specs.refreshRateHz ?? 0) >= 144) score += 26
+      else if (specs.resolutionTier === '4K') score -= 25
+
+      if ((specs.refreshRateHz ?? 0) >= 144) score += 18
+      else if ((specs.refreshRateHz ?? 0) <= 100) score -= 12
+    } else {
+      if (specs.resolutionTier === 'FHD' && (specs.refreshRateHz ?? 0) >= 144) score += 24
+      else if (specs.resolutionTier === 'FHD') score += 12
+      else if (specs.resolutionTier === '4K' || (specs.refreshRateHz ?? 0) >= 240) score -= 25
+    }
+    return score
+  }
+
+  return score
+}
+
 function candidateUtility(product: BuildCandidate, requirements: BuildRequirements): number {
   const numberSpec = (key: string) => {
     const value = specificationValue(product, key)
@@ -347,9 +521,7 @@ function candidateUtility(product: BuildCandidate, requirements: BuildRequiremen
       capability += numberSpec('height') / 20
       break
     case 'MONITOR': {
-      const extra = specificationValue(product, 'extra')
-      if (extra && typeof extra === 'object' && 'resolution' in extra) capability += 2
-      break
+      return scoreMonitorCandidate(product, undefined, requirements)
     }
     default:
       break
@@ -372,7 +544,56 @@ function candidateUtility(product: BuildCandidate, requirements: BuildRequiremen
     modelMatchBonus = 50000
   }
 
+  // Office builds do not benefit from oversized PSUs (> 650W)
+  if (product.role === 'PSU' && useCase.includes('office')) {
+    const watts = numberSpec('wattage')
+    capability = 1 + Math.min(watts, 650) / 80
+  }
+
   return (capability * roleWeight) + modelMatchBonus
+}
+
+function scoreBuildState(
+  products: BuildCandidate[],
+  payable: number,
+  budgetVnd: number,
+  requirements: BuildRequirements,
+): number {
+  const gpu = products.find((p) => p.role === 'GPU')
+  const baseScore = products.reduce((sum, product) => {
+    if (product.role === 'MONITOR') {
+      return sum + scoreMonitorCandidate(product, gpu, requirements)
+    }
+    return sum + candidateUtility(product, requirements)
+  }, 0)
+  if (budgetVnd <= 0 || payable <= 0) return baseScore
+
+  const useCase = normalizeText(requirements.useCase)
+  const isOffice = useCase.includes('office')
+  const isGaming = /\b(gaming|choi game)\b/.test(useCase)
+  const cpu = products.find((p) => p.role === 'CPU')
+  const psu = products.find((p) => p.role === 'PSU')
+
+  let balancePenalty = 0
+  if (cpu && payable > 0) {
+    const cpuShare = productPrice(cpu) / Math.max(budgetVnd, payable)
+    if (isGaming && cpuShare > 0.36) {
+      balancePenalty += (cpuShare - 0.36) * 200
+    } else if (isOffice && budgetVnd <= 25000000 && cpuShare > 0.45) {
+      balancePenalty += (cpuShare - 0.45) * 200
+    }
+  }
+  if (psu && isOffice) {
+    const psuShare = productPrice(psu) / Math.max(budgetVnd, payable)
+    if (psuShare > 0.14) {
+      balancePenalty += (psuShare - 0.14) * 150
+    }
+  }
+
+  const utilizationRatio = payable <= budgetVnd ? payable / budgetVnd : 0
+  const utilizationBonus = utilizationRatio * 20
+
+  return baseScore + utilizationBonus - balancePenalty
 }
 
 function validPurchaseCandidate(product: BuildCandidate): boolean {
@@ -445,17 +666,27 @@ function shortlistCandidates(
     }
   }
 
-  // 4. Affordable and high capability candidates
-  const affordable = valid.filter((c) => productPrice(c) <= requirements.budgetVnd)
-  const byCap = [...(affordable.length > 0 ? affordable : valid)].sort(
+  // 4. Budget-quantile and capability-diverse selection so lower-budget parts are never starved
+  const sortedByPrice = [...valid].sort((left, right) => productPrice(left) - productPrice(right))
+  const affordable = sortedByPrice.filter((c) => productPrice(c) <= requirements.budgetVnd)
+  const pool = affordable.length > 0 ? affordable : sortedByPrice
+
+  // Sample across price quantiles (cheapest -> mid -> high affordable)
+  const quantileSteps = 8
+  for (let i = 0; i < quantileSteps; i++) {
+    if (pool.length === 0 || selected.size >= MAX_CANDIDATES_PER_ROLE) break
+    const idx = Math.min(pool.length - 1, Math.floor((i * (pool.length - 1)) / Math.max(1, quantileSteps - 1)))
+    selected.set(pool[idx].id, pool[idx])
+  }
+
+  const byCap = [...pool].sort(
     (left, right) => candidateUtility(right, requirements) - candidateUtility(left, requirements),
   )
   for (const product of byCap) {
-    if (selected.size >= 12) break
+    if (selected.size >= MAX_CANDIDATES_PER_ROLE - 4) break
     selected.set(product.id, product)
   }
-  const byPrice = [...valid].sort((left, right) => productPrice(left) - productPrice(right))
-  for (const product of byPrice) {
+  for (const product of sortedByPrice) {
     if (selected.size >= MAX_CANDIDATES_PER_ROLE) break
     selected.set(product.id, product)
   }
@@ -478,10 +709,11 @@ function pruneStates(
   states: BuildState[],
   budgetVnd?: number,
   hasRequiredCpuReq: boolean = false,
+  minRemainingCost: number = 0,
 ): BuildState[] {
   const budget = budgetVnd ?? Infinity
-  const withinBudget = states.filter((s) => s.payable <= budget)
-  const overBudget = states.filter((s) => s.payable > budget)
+  const withinBudget = states.filter((s) => s.payable + minRemainingCost <= budget)
+  const overBudget = states.filter((s) => s.payable + minRemainingCost > budget)
 
   const scoreSort = (a: BuildState, b: BuildState) => {
     if (hasRequiredCpuReq && a.hasRequiredCpu !== b.hasRequiredCpu) {
@@ -758,8 +990,9 @@ export async function recommendBuild(
   const ownedComponents = requiredOwnedRoles(requirements)
   let fetchedCandidates: BuildCandidate[]
   try {
+    const rolesToFetch = [...new Set([...requiredRolesIncludingOwned(requirements), 'COOLER' as BuildRole])]
     fetchedCandidates = await dependencies.findCandidates(
-      requiredRolesIncludingOwned(requirements),
+      rolesToFetch,
       ownedComponents,
     )
   } catch (error) {
@@ -799,7 +1032,51 @@ export async function recommendBuild(
     )
   }
 
-  const missingRoles = roles.filter((role) => {
+  // If GPU was inferred from useCase (not explicitly requested) and even the cheapest GPU
+  // cannot fit in budget alongside minimum required components, fall back to an iGPU build.
+  const gpuFallbackNotes: string[] = []
+  let activeRoles = [...roles]
+  if (
+    activeRoles.includes('GPU')
+    && requirements.budgetVnd < 20000000
+    && !requirements.requestedRoles?.includes('GPU')
+    && !requirements.requiredGpuModel
+    && !requirements.requiredCpuModel
+  ) {
+    const validGpus = uniqueCandidates.filter((c) => c.role === 'GPU' && validPurchaseCandidate(c))
+    const validIgpuCpus = uniqueCandidates.filter(
+      (c) => c.role === 'CPU' && validPurchaseCandidate(c) && cpuHasIntegratedGraphics(c) !== false,
+    )
+    if (validGpus.length > 0 && validIgpuCpus.length > 0) {
+      const cheapestGpu = Math.min(...validGpus.map(productPrice))
+      const minOtherRoles = activeRoles
+        .filter((r) => r !== 'GPU' && !ownedByRole.has(r))
+        .reduce((sum, r) => {
+          const validForRole = uniqueCandidates.filter((c) => c.role === r && validPurchaseCandidate(c))
+          return sum + (validForRole.length > 0 ? Math.min(...validForRole.map(productPrice)) : 0)
+        }, 0)
+      if (minOtherRoles + cheapestGpu > requirements.budgetVnd) {
+        activeRoles = activeRoles.filter((r) => r !== 'GPU')
+        gpuFallbackNotes.push(
+          `Ngân sách ${requirements.budgetVnd.toLocaleString()} đ chưa đủ cho card đồ họa rời (từ ${cheapestGpu.toLocaleString()} đ); hệ thống đề xuất cấu hình dùng đồ họa tích hợp (iGPU) cân đối trong ngân sách.`,
+        )
+      }
+    }
+  }
+
+  // Automatically include CPU Cooler for higher-budget or high-TDP builds when coolers exist in catalog
+  const hasCoolersInCatalog = uniqueCandidates.some((c) => c.role === 'COOLER' && validPurchaseCandidate(c))
+  if (
+    hasCoolersInCatalog
+    && !activeRoles.includes('COOLER')
+    && !requirements.excludedRoles?.includes('COOLER')
+    && !ownedByRole.has('COOLER')
+    && (requirements.budgetVnd >= 25000000 || (requirements.requiredCpuModel && /\b(?:k|kf|ks|x|x3d|ryzen\s+9)\b/i.test(requirements.requiredCpuModel)))
+  ) {
+    activeRoles.push('COOLER')
+  }
+
+  const missingRoles = activeRoles.filter((role) => {
     if (ownedByRole.has(role)) return false
     const candidates = uniqueCandidates.filter((candidate) =>
       candidate.role === role && validPurchaseCandidate(candidate),
@@ -838,7 +1115,7 @@ export async function recommendBuild(
   }
 
   const selectedOwned = [...ownedByRole.values()]
-  const searchRoles = roles
+  const searchRoles = activeRoles
     .filter((role) => !ownedByRole.has(role))
     .sort((left, right) => {
       const order: BuildRole[] = [
@@ -847,19 +1124,81 @@ export async function recommendBuild(
       ]
       return order.indexOf(left) - order.indexOf(right)
     })
+  const willHaveGpu = activeRoles.includes('GPU') || ownedByRole.has('GPU')
+  const minCostByRole = new Map<BuildRole, number>()
+  for (const role of searchRoles) {
+    const validForRole = uniqueCandidates.filter((c) => c.role === role && validPurchaseCandidate(c))
+    minCostByRole.set(role, validForRole.length > 0 ? Math.min(...validForRole.map(productPrice)) : 0)
+  }
+
+  // Reserve a realistic monitor floor for mid/high-end Gaming & Graphics builds when budget allows,
+  // so earlier PC components do not starve the monitor down to an entry 1.89M office display.
+  if (searchRoles.includes('MONITOR') && !ownedByRole.has('MONITOR')) {
+    const validMonitors = uniqueCandidates.filter((c) => c.role === 'MONITOR' && validPurchaseCandidate(c))
+    const useCaseNorm = normalizeText(requirements.useCase)
+    const isGraphics = useCaseNorm.includes('graphics') || useCaseNorm.includes('do hoa')
+    const isGaming = /\b(gaming|choi game)\b/.test(useCaseNorm)
+    const minNonMonitorCost = searchRoles
+      .filter((r) => r !== 'MONITOR')
+      .reduce((sum, r) => sum + (minCostByRole.get(r) ?? 0), 0)
+
+    let preferredMonitorPool: BuildCandidate[] = []
+    if (isGaming && requirements.budgetVnd >= 35000000) {
+      preferredMonitorPool = validMonitors.filter((m) => {
+        const s = parseMonitorSpecs(m)
+        return (s.resolutionTier === 'QHD' || s.resolutionTier === '4K') && (s.refreshRateHz ?? 0) >= 144
+      })
+    } else if (isGaming && requirements.budgetVnd >= 24000000) {
+      preferredMonitorPool = validMonitors.filter((m) => {
+        const s = parseMonitorSpecs(m)
+        return (s.resolutionTier === 'QHD' || (s.resolutionTier === 'FHD' && (s.screenInches ?? 24) >= 27))
+          && (s.refreshRateHz ?? 0) >= 144
+      })
+    } else if (isGaming && requirements.budgetVnd >= 20000000) {
+      preferredMonitorPool = validMonitors.filter((m) => (parseMonitorSpecs(m).refreshRateHz ?? 0) >= 144)
+    } else if (isGraphics && requirements.budgetVnd >= 35000000) {
+      preferredMonitorPool = validMonitors.filter((m) => {
+        const s = parseMonitorSpecs(m)
+        return s.isIps && (s.resolutionTier === 'QHD' || s.resolutionTier === '4K') && s.hasColorFocus
+      })
+      if (preferredMonitorPool.length === 0) {
+        preferredMonitorPool = validMonitors.filter((m) => {
+          const s = parseMonitorSpecs(m)
+          return s.isIps && (s.resolutionTier === 'QHD' || s.resolutionTier === '4K')
+        })
+      }
+    } else if (isGraphics && requirements.budgetVnd >= 25000000) {
+      preferredMonitorPool = validMonitors.filter((m) => {
+        const s = parseMonitorSpecs(m)
+        return s.isIps && s.resolutionTier === 'QHD'
+      })
+    }
+
+    if (preferredMonitorPool.length > 0) {
+      const preferredFloor = Math.min(...preferredMonitorPool.map(productPrice))
+      if (minNonMonitorCost + preferredFloor <= requirements.budgetVnd) {
+        minCostByRole.set('MONITOR', preferredFloor)
+      }
+    }
+  }
+
   const evaluate = dependencies.evaluateCompatibility ?? evaluateCompatibility
   let states: BuildState[] = [{
     products: selectedOwned,
-    score: selectedOwned.reduce((sum, product) => sum + candidateUtility(product, requirements), 0),
+    score: scoreBuildState(selectedOwned, 0, requirements.budgetVnd, requirements),
     payable: 0,
     hasRequiredCpu: selectedOwned.some((p) => p.role === 'CPU' && requirements.requiredCpuModel && matchesModel(p, requirements.requiredCpuModel)),
   }]
   let lastCompatibilityErrors: string[] = []
 
-  for (const role of searchRoles) {
+  for (let roleIndex = 0; roleIndex < searchRoles.length; roleIndex++) {
+    const role = searchRoles[roleIndex]
     let poolForRole = uniqueCandidates.filter((candidate) => candidate.role === role)
     if (role === 'CPU' && requirements.requiredCpuModel && requiredCpuFoundInCatalog) {
       poolForRole = poolForRole.filter((c) => matchesModel(c, requirements.requiredCpuModel))
+    } else if (role === 'CPU' && !willHaveGpu) {
+      const igpuPool = poolForRole.filter((c) => cpuHasIntegratedGraphics(c) !== false)
+      if (igpuPool.length > 0) poolForRole = igpuPool
     }
     const roleCandidates = shortlistCandidates(
       poolForRole,
@@ -877,13 +1216,55 @@ export async function recommendBuild(
           lastCompatibilityErrors = compatibility.errors
           continue
         }
+
+        const cpuInState = products.find((p) => p.role === 'CPU')
+        const mbInState = products.find((p) => p.role === 'MAINBOARD')
+        if (cpuInState && mbInState) {
+          const powerDelivery = evaluateCpuMainboardPowerDelivery(cpuInState, mbInState)
+          if (powerDelivery.status === 'incompatible') {
+            lastCompatibilityErrors = [powerDelivery.reason ?? 'Mainboard không đủ khả năng cấp điện cho CPU đã chọn.']
+            continue
+          }
+        }
+
+        if (
+          role === 'CPU'
+          && !activeRoles.includes('COOLER')
+          && !ownedByRole.has('COOLER')
+          && !requirements.requiredCpuModel
+          && hasCoolersInCatalog
+        ) {
+          const cpuTdp = specificationValue(candidate, 'tdp')
+          if ((typeof cpuTdp === 'number' && cpuTdp >= 105) || /\b(?:i[579]-?\d{4,5}k[fs]?|ryzen\s+[79]\s+\d{4}x3?d?)\b/i.test(candidate.name)) {
+            continue
+          }
+        }
+
+        if (role === 'PSU') {
+          const psuWattage = specificationValue(candidate, 'wattage')
+          if (typeof psuWattage === 'number' && compatibility.recommendedPSU > 0 && psuWattage < compatibility.recommendedPSU) {
+            lastCompatibilityErrors = [`Công suất PSU (${psuWattage} W) thấp hơn mức khuyến nghị (${compatibility.recommendedPSU} W).`]
+            continue
+          }
+        }
+
+        if (role === 'MONITOR') {
+          const gpuInState = products.find((p) => p.role === 'GPU')
+          const monitorMatch = isMonitorCompatibleWithGpu(candidate, gpuInState, requirements)
+          if (!monitorMatch.compatible) {
+            lastCompatibilityErrors = [monitorMatch.reason ?? 'Màn hình không tương thích với GPU đã chọn.']
+            continue
+          }
+        }
+
+        const payable = statePayable(products, ownedIds)
         const isMatch = candidate.role === 'CPU' && requirements.requiredCpuModel
           ? matchesModel(candidate, requirements.requiredCpuModel)
           : false
         nextStates.push({
           products,
-          score: state.score + candidateUtility(candidate, requirements),
-          payable: statePayable(products, ownedIds),
+          score: scoreBuildState(products, payable, requirements.budgetVnd, requirements),
+          payable,
           hasRequiredCpu: state.hasRequiredCpu || isMatch,
         })
       }
@@ -902,11 +1283,16 @@ export async function recommendBuild(
         [],
       )
     }
-    states = pruneStates(nextStates, requirements.budgetVnd, hasCpuRequirement)
+
+    const minRemainingCost = searchRoles
+      .slice(roleIndex + 1)
+      .reduce((sum, remainingRole) => sum + (minCostByRole.get(remainingRole) ?? 0), 0)
+    states = pruneStates(nextStates, requirements.budgetVnd, hasCpuRequirement, minRemainingCost)
   }
 
+  const requiredRolesFinal = [...new Set([...activeRoles, ...ownedByRole.keys()])]
   const completeStates = states
-    .filter((state) => requiredRolesIncludingOwned(requirements).every((role) =>
+    .filter((state) => requiredRolesFinal.every((role) =>
       state.products.some((product) => product.role === role),
     ))
   const withinBudgetStates = completeStates.filter((state) => state.payable <= requirements.budgetVnd)
@@ -948,7 +1334,7 @@ export async function recommendBuild(
     )
   }
 
-  const missingFromChosen = requiredRolesIncludingOwned(requirements).filter(
+  const missingFromChosen = requiredRolesFinal.filter(
     (role) => !chosen.products.some((product) => product.role === role),
   )
   if (chosen.products.length === 0 || missingFromChosen.length > 0) {
@@ -981,7 +1367,18 @@ export async function recommendBuild(
   const notes = getCompatibilityNotes(chosen.products, compatibility)
   const status = chosen.payable <= requirements.budgetVnd ? 'recommended' : 'over_budget'
 
-  const customWarnings = [...notes.warnings]
+  const chosenMonitor = chosen.products.find((p) => p.role === 'MONITOR')
+  const monitorNotes: string[] = []
+  if (chosenMonitor) {
+    const monSpecs = parseMonitorSpecs(chosenMonitor)
+    if ((monSpecs.refreshRateHz ?? 0) >= 144) {
+      monitorNotes.push(
+        `Màn hình ${chosenMonitor.name} hỗ trợ tối đa ${monSpecs.resolutionTier ?? 'FHD'} ${monSpecs.refreshRateHz}Hz; FPS thực tế trong game phụ thuộc vào tựa game và thiết lập đồ họa.`,
+      )
+    }
+  }
+
+  const customWarnings = [...gpuFallbackNotes, ...notes.warnings, ...monitorNotes]
   if (requirements.requiredCpuModel && !requiredCpuFoundInCatalog) {
     customWarnings.unshift(
       `Không tìm thấy CPU "${requirements.requiredCpuModel}" còn hàng trong catalog. Đề xuất phương án thay thế:`,
