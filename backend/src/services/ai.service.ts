@@ -962,7 +962,7 @@ Trả duy nhất JSON theo response schema, gồm intent, message, recommendedPr
 2. Với "pc_build", chỉ trích xuất ngân sách VND, mục đích, requiredCpuModel (nếu người dùng chỉ định rõ tên CPU cụ thể như Ryzen 5 9600X, i5-13400F, v.v., ngược lại để rỗng ""), requiredGpuModel (nếu có model card đồ họa cụ thể như RTX 4060, RTX 4070, ngược lại để rỗng ""), linh kiện ưu tiên/yêu cầu/đã có và thiết bị khách chủ động loại trừ. Không chọn sản phẩm, trả ID, giá, tồn kho, tổng tiền hoặc khẳng định tương thích; recommendedProductIds phải là [].
 3. Nếu khách không nêu ngân sách, đặt hasBudget=false, budgetVnd=0 và hỏi ngắn về ngân sách. Không hỏi lại mục đích/linh kiện mà lịch sử cho biết rõ.
 4. Chuẩn hóa "15 triệu" thành 15000000 VND; chỉ đặt hasBudget=true khi ngân sách được nêu rõ, không đoán.
-5. Chỉ thêm MONITOR, KEYBOARD, MOUSE vào excludedRoles khi khách nói rõ không cần mua; chỉ thêm vào ownedComponents khi khách nói đã có. Backend mặc định bao gồm các thiết bị này.
+5. MONITOR được backend mặc định bao gồm trừ khi khách nói rõ không cần mua (thêm MONITOR vào excludedRoles) hoặc đã có (thêm vào ownedComponents). KEYBOARD và MOUSE là thiết bị ngoại vi tùy chọn: chỉ thêm KEYBOARD hoặc MOUSE vào requestedRoles khi khách chủ động yêu cầu mua bàn phím/chuột; không mặc định thêm vào requestedRoles khi khách chỉ yêu cầu build PC.
 6. Với ownedComponents, giữ đúng tên model được khách cung cấp; không bịa model hay thông số. Nếu chưa rõ tên, hỏi ngắn gọn.
 7. Dùng useCase là gaming, office, study, programming, graphics hoặc custom. Mô tả ngắn useCaseDetail khi chọn custom.
 8. Với "general", giữ hành vi tư vấn catalog: chỉ gợi ý ID có trong PRODUCT_CONTEXT, không bịa dữ liệu; nếu không có sản phẩm phù hợp, nói rõ và trả ID [].
@@ -1144,7 +1144,7 @@ Trả duy nhất JSON theo response schema, gồm intent, message, recommendedPr
     const explanationPrompt = `Bạn là trợ lý AI chuyên nghiệp của TK PC Store. Giải thích chi tiết, minh bạch bằng tiếng Việt kết quả tư vấn cấu hình (${buildLabel}).
 Quy tắc:
 1. Chỉ khi nhãn dữ liệu là VERIFIED_BUILD mới được xác nhận cấu hình đã đầy đủ và kiểm tra tương thích. Nếu nhãn là INCOMPLETE_BUILD hoặc INVALID_BUILD, tuyệt đối KHÔNG được ghi là VERIFIED_BUILD hay đã hoàn chỉnh.
-2. Phân biệt rõ từng linh kiện: CPU, GPU, Mainboard, RAM, Ổ cứng (SSD), Nguồn (PSU), Vỏ máy (Case), Tản nhiệt (Cooler) và các phụ kiện.
+2. Phân biệt rõ từng linh kiện trong cấu hình PC chính (CPU, GPU, Mainboard, RAM, SSD, PSU, Case, Tản nhiệt/Màn hình nếu có) và thiết bị ngoại vi tùy chọn (KEYBOARD, MOUSE nếu khách có yêu cầu). Không tự nhận cấu hình thiếu Keyboard hoặc Mouse là thiếu linh kiện bắt buộc.
 3. Nêu rõ model và giải thích lý do lựa chọn từng linh kiện chính (đặc biệt là CPU và GPU).
 4. Nếu người dùng chỉ định model CPU (như Ryzen 5 9600X), xác nhận rằng cấu hình đã đáp ứng đúng model đó nếu có trong danh sách linh kiện.
 5. Khi nhãn là VERIFIED_BUILD, trình bày tổng tiền và số tiền còn dư theo đúng số liệu backend đã tính (totalPayable, remainingBudget); không tự cộng trừ sai lệch.

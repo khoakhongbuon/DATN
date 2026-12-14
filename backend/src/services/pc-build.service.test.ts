@@ -107,8 +107,8 @@ test('recommends a complete office build within 10, 15, and 20 million VND budge
     assert.equal(result.withinBudget, true)
     assert.ok(result.totalPayable <= budgetVnd)
     assert.ok(result.items.some((item) => item.role === 'MONITOR'))
-    assert.ok(result.items.some((item) => item.role === 'KEYBOARD'))
-    assert.ok(result.items.some((item) => item.role === 'MOUSE'))
+    assert.equal(result.items.some((item) => item.role === 'KEYBOARD'), false)
+    assert.equal(result.items.some((item) => item.role === 'MOUSE'), false)
   }
 })
 
@@ -165,8 +165,8 @@ test('honors explicit peripheral exclusions and treats exact owned components as
   assert.equal(ownedCpu?.owned, true)
   assert.equal(ownedCpu?.appliedPrice, 0)
   assert.equal(result.items.some((item) => item.role === 'MONITOR'), false)
-  assert.ok(result.items.some((item) => item.role === 'KEYBOARD'))
-  assert.ok(result.items.some((item) => item.role === 'MOUSE'))
+  assert.equal(result.items.some((item) => item.role === 'KEYBOARD'), false)
+  assert.equal(result.items.some((item) => item.role === 'MOUSE'), false)
 })
 
 test('asks for clarification rather than guessing an unmatched owned component', async () => {
@@ -205,8 +205,8 @@ test('returns the nearest valid over-budget build with an exact deficit', async 
 
   assert.equal(result.status, 'over_budget')
   assert.equal(result.withinBudget, false)
-  assert.equal(result.totalPayable, 5300000)
-  assert.equal(result.deficit, 4300000)
+  assert.equal(result.totalPayable, 5000000)
+  assert.equal(result.deficit, 4000000)
 })
 
 test('returns backend-calculated totals for an available alternative build', async () => {
@@ -450,27 +450,91 @@ test('resolveBuildRole prioritizes category over product name words like case or
   )
 })
 
-test('returns insufficient_catalog with zero remainingBudget when Keyboard is missing from catalog', async () => {
-  const withoutKeyboard = realisticCatalog().filter((c) => c.role !== 'KEYBOARD')
+test('succeeds with recommended build even when catalog has no Keyboard or Mouse', async () => {
+  const withoutPeripherals = realisticCatalog().filter(
+    (c) => c.role !== 'KEYBOARD' && c.role !== 'MOUSE',
+  )
   const result = await recommendBuild(
     requirements({ budgetVnd: 50000000 }),
-    dependencies(withoutKeyboard),
+    dependencies(withoutPeripherals),
   )
 
-  assert.equal(result.status, 'insufficient_catalog')
-  assert.deepEqual(result.missingRoles, ['KEYBOARD'])
-  assert.equal(result.items.length, 0)
-  assert.equal(result.totalPayable, 0)
-  assert.equal(result.remainingBudget, 0)
-  assert.equal(result.withinBudget, false)
+  assert.equal(result.status, 'recommended')
+  assert.deepEqual(result.missingRoles, [])
+  assert.ok(result.totalPayable > 0)
+  assert.equal(result.remainingBudget, 50000000 - result.totalPayable)
 })
 
-test('rejects inactive or out-of-stock Keyboard and reports insufficient_catalog', async () => {
+test('does not automatically include Keyboard or Mouse when catalog has them unless requested', async () => {
+  const result = await recommendBuild(
+    requirements({ budgetVnd: 50000000 }),
+    dependencies(realisticCatalog()),
+  )
+
+  assert.equal(result.status, 'recommended')
+  assert.equal(result.items.some((item) => item.role === 'KEYBOARD'), false)
+  assert.equal(result.items.some((item) => item.role === 'MOUSE'), false)
+})
+
+test('includes Keyboard and adds its price when user explicitly requests Keyboard', async () => {
+  const withoutPeripherals = await recommendBuild(
+    requirements({ budgetVnd: 50000000 }),
+    dependencies(realisticCatalog()),
+  )
+  const withKeyboard = await recommendBuild(
+    requirements({ budgetVnd: 50000000, requestedRoles: ['KEYBOARD'] }),
+    dependencies(realisticCatalog()),
+  )
+
+  const kbItem = withKeyboard.items.find((item) => item.role === 'KEYBOARD')
+  assert.equal(withKeyboard.status, 'recommended')
+  assert.ok(kbItem)
+  assert.equal(withKeyboard.items.some((item) => item.role === 'MOUSE'), false)
+  assert.equal(withKeyboard.totalPayable, withoutPeripherals.totalPayable + kbItem.appliedPrice)
+  assert.equal(withKeyboard.remainingBudget, 50000000 - withKeyboard.totalPayable)
+})
+
+test('includes Mouse and adds its price when user explicitly requests Mouse', async () => {
+  const withoutPeripherals = await recommendBuild(
+    requirements({ budgetVnd: 50000000 }),
+    dependencies(realisticCatalog()),
+  )
+  const withMouse = await recommendBuild(
+    requirements({ budgetVnd: 50000000, requestedRoles: ['MOUSE'] }),
+    dependencies(realisticCatalog()),
+  )
+
+  const mouseItem = withMouse.items.find((item) => item.role === 'MOUSE')
+  assert.equal(withMouse.status, 'recommended')
+  assert.ok(mouseItem)
+  assert.equal(withMouse.items.some((item) => item.role === 'KEYBOARD'), false)
+  assert.equal(withMouse.totalPayable, withoutPeripherals.totalPayable + mouseItem.appliedPrice)
+})
+
+test('includes both Keyboard and Mouse when user explicitly requests both', async () => {
+  const withBoth = await recommendBuild(
+    requirements({ budgetVnd: 50000000, requestedRoles: ['KEYBOARD', 'MOUSE'] }),
+    dependencies(realisticCatalog()),
+  )
+
+  const kbItem = withBoth.items.find((item) => item.role === 'KEYBOARD')
+  const mouseItem = withBoth.items.find((item) => item.role === 'MOUSE')
+  assert.equal(withBoth.status, 'recommended')
+  assert.ok(kbItem)
+  assert.ok(mouseItem)
+  assert.equal(
+    withBoth.totalPayable,
+    withBoth.items.reduce((sum, item) => sum + item.appliedPrice, 0),
+  )
+  assert.equal(withBoth.remainingBudget, 50000000 - withBoth.totalPayable)
+})
+
+test('rejects inactive or out-of-stock Keyboard when user explicitly requests Keyboard', async () => {
   const invalidKeyboardCatalog = realisticCatalog().map((c) =>
     c.role === 'KEYBOARD' ? { ...c, isActive: false, stock: 0 } : c,
   )
   const result = await recommendBuild(
-    requirements({ budgetVnd: 50000000 }),
+    requirements({ budgetVnd: 50000000, requestedRoles: ['KEYBOARD'] }),
     dependencies(invalidKeyboardCatalog),
   )
 

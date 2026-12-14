@@ -103,7 +103,8 @@ const MAX_DATABASE_CANDIDATES_PER_ROLE = 120
 const MAX_CANDIDATES_PER_ROLE = 18
 const MAX_BUILD_STATES = 96
 const CORE_ROLES: BuildRole[] = ['CPU', 'MAINBOARD', 'RAM', 'STORAGE', 'PSU', 'CASE']
-const PERIPHERAL_ROLES: BuildRole[] = ['MONITOR', 'KEYBOARD', 'MOUSE']
+const DEFAULT_PERIPHERAL_ROLES: BuildRole[] = ['MONITOR']
+const OPTIONAL_PERIPHERAL_ROLES: BuildRole[] = ['KEYBOARD', 'MOUSE']
 const DIRECT_ROLE_NAMES = new Set<BuildRole>([
   'CPU', 'MAINBOARD', 'RAM', 'STORAGE', 'GPU', 'PSU', 'CASE', 'COOLER',
 ])
@@ -262,16 +263,20 @@ function isRequiredGpu(requirements: BuildRequirements): boolean {
 function rolesForBuild(requirements: BuildRequirements): BuildRole[] {
   const excluded = new Set(requirements.excludedRoles ?? [])
   const owned = new Set((requirements.ownedComponents ?? []).map(({ role }) => role))
+  const requested = new Set(requirements.requestedRoles ?? [])
   const roles = [
     ...CORE_ROLES.filter((role) => !owned.has(role)),
-    ...PERIPHERAL_ROLES.filter((role) => !excluded.has(role) && !owned.has(role)),
+    ...DEFAULT_PERIPHERAL_ROLES.filter((role) => !excluded.has(role) && !owned.has(role)),
+    ...OPTIONAL_PERIPHERAL_ROLES.filter(
+      (role) => requested.has(role) && !excluded.has(role) && !owned.has(role),
+    ),
   ]
 
   if (isRequiredGpu(requirements) && !excluded.has('GPU') && !owned.has('GPU')) {
     roles.push('GPU')
   }
   if (
-    requirements.requestedRoles?.includes('COOLER')
+    requested.has('COOLER')
     && !excluded.has('COOLER')
     && !owned.has('COOLER')
   ) {
@@ -282,9 +287,14 @@ function rolesForBuild(requirements: BuildRequirements): BuildRole[] {
 }
 
 function requiredOwnedRoles(requirements: BuildRequirements): OwnedBuildComponent[] {
-  const roles = new Set<BuildRole>([...CORE_ROLES, ...PERIPHERAL_ROLES])
+  const roles = new Set<BuildRole>([...CORE_ROLES, ...DEFAULT_PERIPHERAL_ROLES])
   if (isRequiredGpu(requirements)) roles.add('GPU')
   if (requirements.requestedRoles?.includes('COOLER')) roles.add('COOLER')
+  for (const role of OPTIONAL_PERIPHERAL_ROLES) {
+    if (requirements.requestedRoles?.includes(role)) {
+      roles.add(role)
+    }
+  }
   const excluded = new Set(requirements.excludedRoles ?? [])
   return (requirements.ownedComponents ?? []).filter(
     (item) => roles.has(item.role) && !excluded.has(item.role),

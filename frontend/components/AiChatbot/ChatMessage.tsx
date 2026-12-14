@@ -32,7 +32,59 @@ function formatPrice(value: number) {
   }).format(value)
 }
 
+const OPTIONAL_PERIPHERAL_ROLES = new Set(['KEYBOARD', 'MOUSE'])
+
+function BuildItemRow({ item }: { item: BuildRecommendation['items'][number] }) {
+  return (
+    <li className="flex gap-2.5 rounded-lg bg-white p-2">
+      {item.image ? (
+        <img
+          src={item.image}
+          alt=""
+          className="h-12 w-12 shrink-0 rounded-md bg-slate-50 object-contain"
+          loading="lazy"
+        />
+      ) : (
+        <div
+          aria-hidden="true"
+          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-bold text-slate-500"
+        >
+          PC
+        </div>
+      )}
+      <div className="min-w-0 flex-1">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+          {BUILD_ROLE_LABELS[item.role] ?? item.role}
+          {item.owned && <span className="ml-1.5 normal-case text-emerald-700">Đã có</span>}
+        </p>
+        <Link
+          href={`/products/${encodeURIComponent(item.slug)}`}
+          className="line-clamp-2 text-xs font-semibold text-slate-800 hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+        >
+          {item.name}
+        </Link>
+        {item.owned ? (
+          <p className="mt-1 text-xs font-medium text-emerald-700">Không tính vào chi phí mua</p>
+        ) : (
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+            <span className="font-bold text-blue-700">{formatPrice(item.appliedPrice)}</span>
+            {item.savings > 0 && (
+              <>
+                <span className="text-slate-400 line-through">{formatPrice(item.listPrice)}</span>
+                <span className="text-emerald-700">Tiết kiệm {formatPrice(item.savings)}</span>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </li>
+  )
+}
+
 function BuildSummary({ build }: { build: BuildRecommendation }) {
+  const coreItems = build.items.filter((item) => !OPTIONAL_PERIPHERAL_ROLES.has(item.role))
+  const optionalPeripheralItems = build.items.filter((item) => OPTIONAL_PERIPHERAL_ROLES.has(item.role))
+
   return (
     <section
       aria-label="Cấu hình PC được tư vấn"
@@ -40,60 +92,32 @@ function BuildSummary({ build }: { build: BuildRecommendation }) {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">
-          Cấu hình đề xuất
+          Cấu hình PC chính
         </h4>
         <span className="rounded-full bg-white px-2.5 py-1 text-xs font-semibold text-blue-800">
           {BUILD_STATUS_LABELS[build.status]}
         </span>
       </div>
 
-      {build.items.length > 0 && (
+      {coreItems.length > 0 && (
         <ul className="space-y-2">
-          {build.items.map((item) => (
-            <li key={`${item.role}-${item.id}`} className="flex gap-2.5 rounded-lg bg-white p-2">
-              {item.image ? (
-                <img
-                  src={item.image}
-                  alt=""
-                  className="h-12 w-12 shrink-0 rounded-md bg-slate-50 object-contain"
-                  loading="lazy"
-                />
-              ) : (
-                <div
-                  aria-hidden="true"
-                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-bold text-slate-500"
-                >
-                  PC
-                </div>
-              )}
-              <div className="min-w-0 flex-1">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  {BUILD_ROLE_LABELS[item.role] ?? item.role}
-                  {item.owned && <span className="ml-1.5 normal-case text-emerald-700">Đã có</span>}
-                </p>
-                <Link
-                  href={`/products/${encodeURIComponent(item.slug)}`}
-                  className="line-clamp-2 text-xs font-semibold text-slate-800 hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                >
-                  {item.name}
-                </Link>
-                {item.owned ? (
-                  <p className="mt-1 text-xs font-medium text-emerald-700">Không tính vào chi phí mua</p>
-                ) : (
-                  <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
-                    <span className="font-bold text-blue-700">{formatPrice(item.appliedPrice)}</span>
-                    {item.savings > 0 && (
-                      <>
-                        <span className="text-slate-400 line-through">{formatPrice(item.listPrice)}</span>
-                        <span className="text-emerald-700">Tiết kiệm {formatPrice(item.savings)}</span>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            </li>
+          {coreItems.map((item) => (
+            <BuildItemRow key={`${item.role}-${item.id}`} item={item} />
           ))}
         </ul>
+      )}
+
+      {optionalPeripheralItems.length > 0 && (
+        <div className="space-y-2 border-t border-blue-200 pt-2">
+          <h5 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+            Thiết bị ngoại vi tùy chọn
+          </h5>
+          <ul className="space-y-2">
+            {optionalPeripheralItems.map((item) => (
+              <BuildItemRow key={`${item.role}-${item.id}`} item={item} />
+            ))}
+          </ul>
+        </div>
       )}
 
       {build.items.length > 0 && (
