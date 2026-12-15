@@ -13,6 +13,8 @@ export type CompatibilityCandidate = {
   name: string
   price: number
   salePrice: number | null
+  stock?: number
+  isActive?: boolean
   category?: { id: string; name: string; slug: string } | null
   brand?: { id: string; name: string; slug: string } | null
   specifications?: CompatibilitySpecification[]
@@ -20,6 +22,9 @@ export type CompatibilityCandidate = {
 
 export type CompatibilityResult = {
   compatible: boolean
+  readyForCart: boolean
+  missingRequiredComponents: ComponentType[]
+  outOfStockIds: string[]
   components: Array<{
     id: string
     name: string
@@ -27,6 +32,7 @@ export type CompatibilityResult = {
     price: number
     salePrice: number | null
     unitPrice: number
+    stock?: number
     category?: { id: string; name: string; slug: string } | null
     brand?: { id: string; name: string; slug: string } | null
     specifications: Record<string, unknown>
@@ -741,19 +747,50 @@ export function evaluateCompatibility(selected: CompatibilityCandidate[]): Compa
   }
 
   const types = Array.from(new Set(components.map((component) => component.type)))
+  const baseRequired: ComponentType[] = ['CPU', 'MAINBOARD', 'RAM', 'STORAGE', 'PSU', 'CASE']
+  const missingRequiredComponents = baseRequired.filter((role) => !types.includes(role))
+  if (cpu && !gpu && cpuHasIntegratedGraphics(cpu) === false && !missingRequiredComponents.includes('GPU')) {
+    missingRequiredComponents.push('GPU')
+  }
+
+  const outOfStockIds = selected
+    .filter((product) => typeof product.stock === 'number' && product.stock <= 0)
+    .map((product) => product.id)
+
+  if (outOfStockIds.length > 0) {
+    const outOfStockNames = selected
+      .filter((product) => outOfStockIds.includes(product.id))
+      .map((product) => product.name)
+      .join(', ')
+    warnings.push(`Sản phẩm đã hết hàng: ${outOfStockNames}.`)
+  }
+
+  const readyForCart =
+    selected.length > 0 &&
+    errors.length === 0 &&
+    missingRequiredComponents.length === 0 &&
+    outOfStockIds.length === 0
+
   const result: CompatibilityResult = {
     compatible: errors.length === 0,
-    components: components.map((component) => ({
-      id: component.id,
-      name: component.name,
-      type: component.type,
-      price: component.price,
-      salePrice: component.salePrice,
-      unitPrice: component.unitPrice,
-      category: component.category,
-      brand: component.brand,
-      specifications: component.specifications,
-    })),
+    readyForCart,
+    missingRequiredComponents,
+    outOfStockIds,
+    components: components.map((component) => {
+      const source = selected.find((item) => item.id === component.id)
+      return {
+        id: component.id,
+        name: component.name,
+        type: component.type,
+        price: component.price,
+        salePrice: component.salePrice,
+        unitPrice: component.unitPrice,
+        ...(typeof source?.stock === 'number' ? { stock: source.stock } : {}),
+        category: component.category,
+        brand: component.brand,
+        specifications: component.specifications,
+      }
+    }),
     totalPrice: components.reduce((sum, component) => sum + component.unitPrice, 0),
     estimatedPower,
     recommendedPSU,

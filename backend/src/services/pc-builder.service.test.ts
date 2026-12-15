@@ -385,6 +385,42 @@ test('evaluates CPU and Mainboard power delivery by CPU TDP and chipset instead 
   assert.equal(evaluateCpuMainboardPowerDelivery(i5NonK, h610).status, 'compatible')
 })
 
+test('marks readyForCart only when all required components are present, compatible, and in stock', async () => {
+  const cpu = { ...product('cpu-1', 'CPU', { socket: 'AM5', tdp: 65 }, 5000000), name: 'AMD Ryzen 5 7600', stock: 5 }
+  const mb = { ...product('mb-1', 'MAINBOARD', { socket: 'AM5', ramType: 'DDR5', formFactor: 'Micro-ATX', ramSlots: 4, maxRam: 128 }, 3500000), stock: 3 }
+  const ram = { ...product('ram-1', 'RAM', { type: 'DDR5', modules: 2, capacity: 32 }, 2500000), stock: 4 }
+  const storage = { ...product('ssd-1', 'STORAGE', {}, 1500000), stock: 6 }
+  const psu = { ...product('psu-1', 'PSU', { wattage: 650 }, 1600000), stock: 4 }
+  const pcCase = { ...product('case-1', 'CASE', { motherboardSupport: 'Micro-ATX, Mini-ITX' }, 1200000), stock: 2 }
+
+  // Incomplete build (missing CASE, PSU, STORAGE, RAM)
+  const incomplete = await evaluateCompatibility([cpu, mb])
+  assert.equal(incomplete.compatible, true)
+  assert.equal(incomplete.readyForCart, false)
+  assert.deepEqual(incomplete.missingRequiredComponents, ['RAM', 'STORAGE', 'PSU', 'CASE'])
+
+  // Complete, compatible, in-stock build
+  const complete = await evaluateCompatibility([cpu, mb, ram, storage, psu, pcCase])
+  assert.equal(complete.compatible, true)
+  assert.equal(complete.readyForCart, true)
+  assert.deepEqual(complete.missingRequiredComponents, [])
+  assert.deepEqual(complete.outOfStockIds, [])
+
+  // Out of stock component blocks readyForCart
+  const outOfStockCase = { ...pcCase, stock: 0 }
+  const oosResult = await evaluateCompatibility([cpu, mb, ram, storage, psu, outOfStockCase])
+  assert.equal(oosResult.compatible, true)
+  assert.equal(oosResult.readyForCart, false)
+  assert.deepEqual(oosResult.outOfStockIds, ['case-1'])
+
+  // CPU without iGPU requires discrete GPU for readyForCart
+  const cpuNoIgpu = { ...product('cpu-f', 'CPU', { socket: 'LGA1700', tdp: 65 }, 4000000), name: 'Intel Core i5-12400F', stock: 5 }
+  const mbIntel = { ...product('mb-lga', 'MAINBOARD', { socket: 'LGA1700', ramType: 'DDR5', formFactor: 'Micro-ATX', ramSlots: 4, maxRam: 128 }, 3200000), stock: 3 }
+  const missingGpuResult = await evaluateCompatibility([cpuNoIgpu, mbIntel, ram, storage, psu, pcCase])
+  assert.equal(missingGpuResult.readyForCart, false)
+  assert.ok(missingGpuResult.missingRequiredComponents.includes('GPU'))
+})
+
 after(() => {
   if (originalDatabaseUrl === undefined) {
     delete process.env.DATABASE_URL

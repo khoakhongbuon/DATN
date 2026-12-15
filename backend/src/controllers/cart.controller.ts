@@ -27,6 +27,17 @@ export async function addItem(req: Request, res: Response, next: NextFunction) {
   } catch (err) { next(err) }
 }
 
+export async function addItemsBatch(req: Request, res: Response, next: NextFunction) {
+  try {
+    assertSelf(req)
+    const { items, verifyPcBuild } = req.body ?? {}
+    const data = await service.addItemsBatch(req.userId!, items, {
+      verifyPcBuild: Boolean(verifyPcBuild),
+    })
+    return res.status(201).json({ success: true, data })
+  } catch (err) { next(err) }
+}
+
 export async function updateItem(req: Request, res: Response, next: NextFunction) {
   try {
     assertSelf(req)

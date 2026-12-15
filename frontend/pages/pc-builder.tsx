@@ -1,9 +1,25 @@
 import Link from 'next/link'
 import { useEffect, useMemo, useState } from 'react'
-import { API_BASE_URL } from '../lib/cart'
+import { API_BASE_URL, apiFetch, cartHeaders } from '../lib/cart'
+import { useAuth } from '../lib/auth'
 import { ProductImageFallback } from '../components/ProductImageFallback'
 
 type ComponentKey = 'CPU' | 'MAINBOARD' | 'RAM' | 'GPU' | 'STORAGE' | 'PSU' | 'CASE' | 'COOLER'
+type BuildUseCase = 'OFFICE' | 'GAMING' | 'GRAPHICS'
+
+const PC_BUILDER_STORAGE_KEY = 'tk_pc_builder_state_v1'
+const PC_BUILDER_STORAGE_VERSION = 1
+
+const EMPTY_SELECTED: Record<ComponentKey, Product | null> = {
+  CPU: null,
+  MAINBOARD: null,
+  RAM: null,
+  GPU: null,
+  STORAGE: null,
+  PSU: null,
+  CASE: null,
+  COOLER: null,
+}
 
 type ProductSpecification = {
   socket?: string | null
@@ -40,6 +56,9 @@ type ProductApiResponse = {
 
 type CompatibilityResult = {
   compatible: boolean
+  readyForCart?: boolean
+  missingRequiredComponents?: ComponentKey[]
+  outOfStockIds?: string[]
   totalPrice: number
   estimatedPower: number
   recommendedPSU: number
@@ -53,6 +72,7 @@ type CompatibilityResult = {
     price: number
     salePrice: number | null
     unitPrice: number
+    stock?: number
     category?: { id: string; name: string; slug: string } | null
     brand?: { id: string; name: string; slug: string } | null
     specifications: Record<string, unknown>
@@ -223,16 +243,12 @@ function getProductRamType(product: Product | null | undefined): string | undefi
 }
 
 export default function PcBuilderPage() {
-  const [selected, setSelected] = useState<Record<ComponentKey, Product | null>>({
-    CPU: null,
-    MAINBOARD: null,
-    RAM: null,
-    GPU: null,
-    STORAGE: null,
-    PSU: null,
-    CASE: null,
-    COOLER: null,
-  })
+  const { user, authenticated } = useAuth()
+  const [selected, setSelected] = useState<Record<ComponentKey, Product | null>>(EMPTY_SELECTED)
+  const [budget, setBudget] = useState<string>('')
+  const [useCase, setUseCase] = useState<BuildUseCase>('GAMING')
+  const [hydrated, setHydrated] = useState(false)
+  const [persistenceNotice, setPersistenceNotice] = useState('')
   const [selectorKey, setSelectorKey] = useState<ComponentKey | null>(null)
   const [selectorQuery, setSelectorQuery] = useState('')
   const [selectedBrandSlug, setSelectedBrandSlug] = useState('')
@@ -244,6 +260,11 @@ export default function PcBuilderPage() {
   const [checking, setChecking] = useState(false)
   const [result, setResult] = useState<CompatibilityResult | null>(null)
   const [resultError, setResultError] = useState('')
+  const [checkedSignature, setCheckedSignature] = useState<string | null>(null)
+  const [addingToCart, setAddingToCart] = useState(false)
+  const [cartMessage, setCartMessage] = useState('')
+  const [cartError, setCartError] = useState('')
+  const [addedBuildSignature, setAddedBuildSignature] = useState<string | null>(null)
 
   const selectedEntries = useMemo(
     () => componentOptions.map((option) => ({ option, product: selected[option.key] })).filter((entry) => entry.product),
@@ -256,6 +277,138 @@ export default function PcBuilderPage() {
   )
 
   const selectedIds = useMemo(() => selectedEntries.map((entry) => entry.product?.id).filter(Boolean) as string[], [selectedEntries])
+  const buildSignature = useMemo(() => selectedIds.join('|'), [selectedIds])
+  const isCheckCurrent = Boolean(result && checkedSignature !== null && checkedSignature === buildSignature)
+  const canAddToCart = Boolean(
+    isCheckCurrent &&
+    result?.compatible &&
+    result?.readyForCart &&
+    (result?.missingRequiredComponents?.length ?? 0) === 0 &&
+    (result?.outOfStockIds?.length ?? 0) === 0 &&
+    (result?.errors?.length ?? 0) === 0
+  )
+
+  const invalidateCheckState = () => {
+    setResult(null)
+    setResultError('')
+    setCheckedSignature(null)
+    setCartMessage('')
+    setCartError('')
+    setAddedBuildSignature(null)
+  }
+
+  // Hydrate persisted PC build state once on mount and validate stored products against backend
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    let active = true
+    const controller = new AbortController()
+
+    const restore = async () => {
+      let restoredSelected: Record<ComponentKey, Product | null> = { ...EMPTY_SELECTED }
+      try {
+        const raw = window.localStorage.getItem(PC_BUILDER_STORAGE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            version?: number
+            selected?: Partial<Record<ComponentKey, Product | null>>
+            budget?: string
+            useCase?: BuildUseCase
+            filterCompatibleOnly?: boolean
+          }
+          if (parsed && parsed.version === PC_BUILDER_STORAGE_VERSION) {
+            if (typeof parsed.budget === 'string') setBudget(parsed.budget)
+            if (parsed.useCase === 'OFFICE' || parsed.useCase === 'GAMING' || parsed.useCase === 'GRAPHICS') {
+              setUseCase(parsed.useCase)
+            }
+            if (typeof parsed.filterCompatibleOnly === 'boolean') {
+              setFilterCompatibleOnly(parsed.filterCompatibleOnly)
+            }
+            if (parsed.selected && typeof parsed.selected === 'object') {
+              for (const option of componentOptions) {
+                const candidate = parsed.selected[option.key]
+                if (candidate && typeof candidate.id === 'string' && candidate.id.trim()) {
+                  restoredSelected[option.key] = candidate
+                }
+              }
+              setSelected(restoredSelected)
+            }
+          } else {
+            window.localStorage.removeItem(PC_BUILDER_STORAGE_KEY)
+          }
+        }
+      } catch {
+        window.localStorage.removeItem(PC_BUILDER_STORAGE_KEY)
+      } finally {
+        if (active) setHydrated(true)
+      }
+
+      const entriesToVerify = componentOptions
+        .map((option) => ({ key: option.key, product: restoredSelected[option.key] }))
+        .filter((entry): entry is { key: ComponentKey; product: Product } => Boolean(entry.product))
+
+      if (entriesToVerify.length === 0) return
+
+      let removedStale = false
+      const verifiedUpdates: Partial<Record<ComponentKey, Product | null>> = {}
+
+      await Promise.all(
+        entriesToVerify.map(async ({ key, product }) => {
+          try {
+            const response = await fetch(`${API_BASE_URL}/api/products/${encodeURIComponent(product.id)}`, {
+              signal: controller.signal,
+              headers: { Accept: 'application/json' },
+            })
+            if (!response.ok) {
+              if (response.status === 404) {
+                verifiedUpdates[key] = null
+                removedStale = true
+              }
+              return
+            }
+            const payload = await response.json() as { success?: boolean; data?: Product & { isActive?: boolean } }
+            if (!payload.data || payload.data.isActive === false) {
+              verifiedUpdates[key] = null
+              removedStale = true
+            } else {
+              verifiedUpdates[key] = payload.data
+            }
+          } catch {
+            // Keep existing cached snapshot on transient network error
+          }
+        }),
+      )
+
+      if (!active || Object.keys(verifiedUpdates).length === 0) return
+      setSelected((previous) => ({ ...previous, ...verifiedUpdates }))
+      if (removedStale) {
+        setPersistenceNotice('Một số linh kiện đã lưu không còn tồn tại hoặc đã ngừng kinh doanh nên đã được gỡ khỏi cấu hình.')
+      }
+    }
+
+    void restore()
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [])
+
+  // Persist PC build state after hydration completes
+  useEffect(() => {
+    if (!hydrated || typeof window === 'undefined') return
+    try {
+      const payload = {
+        version: PC_BUILDER_STORAGE_VERSION,
+        selected,
+        budget,
+        useCase,
+        filterCompatibleOnly,
+        updatedAt: Date.now(),
+      }
+      window.localStorage.setItem(PC_BUILDER_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [hydrated, selected, budget, useCase, filterCompatibleOnly])
 
   const activeConstraint = useMemo(() => {
     if (!selectorKey) return null
@@ -387,6 +540,9 @@ export default function PcBuilderPage() {
     if (selectedIds.length === 0) return
     setChecking(true)
     setResultError('')
+    setCartMessage('')
+    setCartError('')
+    setAddedBuildSignature(null)
     try {
       const response = await fetch(`${API_BASE_URL}/api/pc-builder/check`, {
         method: 'POST',
@@ -396,27 +552,69 @@ export default function PcBuilderPage() {
       const payload = await response.json() as { success?: boolean; data?: CompatibilityResult; message?: string; error?: string }
       if (!response.ok || !payload.data) throw new Error(payload.message || payload.error || 'Không thể kiểm tra tương thích.')
       setResult(payload.data)
+      setCheckedSignature(buildSignature)
     } catch (error) {
       setResultError((error as Error).message || 'Không thể kiểm tra tương thích.')
+      setCheckedSignature(null)
     } finally {
       setChecking(false)
     }
   }
 
+  const addBuildToCart = async () => {
+    if (!canAddToCart || addingToCart || selectedIds.length === 0) return
+    if (addedBuildSignature === buildSignature) return
+
+    if (!authenticated || !user?.id) {
+      setCartError('Vui lòng đăng nhập để sử dụng giỏ hàng.')
+      return
+    }
+
+    setAddingToCart(true)
+    setCartError('')
+    setCartMessage('')
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/api/cart/${encodeURIComponent(user.id)}/items/batch`, {
+        method: 'POST',
+        headers: cartHeaders(true),
+        body: JSON.stringify({
+          items: selectedIds.map((productId) => ({ productId, quantity: 1 })),
+          verifyPcBuild: true,
+        }),
+      })
+      const payload = await response.json().catch(() => ({})) as { success?: boolean; message?: string; error?: string }
+      if (!response.ok) {
+        const message = payload.message || payload.error || 'Không thể thêm cấu hình vào giỏ hàng.'
+        setCartError(message)
+        if (response.status === 404 || response.status === 409 || response.status === 400) {
+          setCheckedSignature(null)
+        }
+        return
+      }
+      setAddedBuildSignature(buildSignature)
+      setCartMessage('Đã thêm toàn bộ cấu hình vào giỏ hàng.')
+      window.dispatchEvent(new Event('tk-cart-updated'))
+    } catch (error) {
+      setCartError((error as Error).message || 'Không thể thêm cấu hình vào giỏ hàng. Vui lòng thử lại.')
+    } finally {
+      setAddingToCart(false)
+    }
+  }
+
   const resetBuild = () => {
-    setSelected({
-      CPU: null,
-      MAINBOARD: null,
-      RAM: null,
-      GPU: null,
-      STORAGE: null,
-      PSU: null,
-      CASE: null,
-      COOLER: null,
-    })
-    setResult(null)
-    setResultError('')
+    setSelected({ ...EMPTY_SELECTED })
+    setBudget('')
+    setUseCase('GAMING')
+    setPersistenceNotice('')
+    invalidateCheckState()
     setSelectorKey(null)
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(PC_BUILDER_STORAGE_KEY)
+      } catch {
+        // Ignore storage error
+      }
+    }
   }
 
   const currentOption = selectorKey ? componentLookup[selectorKey] : null
@@ -430,11 +628,59 @@ export default function PcBuilderPage() {
           <span>PC Builder</span>
         </nav>
 
-        <div className="mt-6">
-          <p className="text-xs font-black uppercase tracking-[0.22em] text-blue-600">TK | PC Builder</p>
-          <h1 className="mt-2 text-3xl font-black sm:text-4xl">PC Builder — Xây dựng cấu hình</h1>
-          <p className="mt-3 max-w-2xl text-slate-600">Lựa chọn đầy đủ linh kiện chính hãng và kiểm tra khả năng tương thích hệ thống tức thì.</p>
+        <div className="mt-6 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+          <div>
+            <p className="text-xs font-black uppercase tracking-[0.22em] text-blue-600">TK | PC Builder</p>
+            <h1 className="mt-2 text-3xl font-black sm:text-4xl">PC Builder — Xây dựng cấu hình</h1>
+            <p className="mt-3 max-w-2xl text-slate-600">Lựa chọn đầy đủ linh kiện chính hãng và kiểm tra khả năng tương thích hệ thống tức thì.</p>
+          </div>
+          <div className="flex flex-wrap items-end gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
+            <div>
+              <label htmlFor="pc-builder-usecase" className="block text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Mục đích sử dụng
+              </label>
+              <select
+                id="pc-builder-usecase"
+                value={useCase}
+                onChange={(event) => setUseCase(event.target.value as BuildUseCase)}
+                className="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-800 outline-none focus:border-blue-500"
+              >
+                <option value="OFFICE">Văn phòng (Office)</option>
+                <option value="GAMING">Gaming</option>
+                <option value="GRAPHICS">Đồ họa / Workstation</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="pc-builder-budget" className="block text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Ngân sách dự kiến (VNĐ)
+              </label>
+              <input
+                id="pc-builder-budget"
+                type="number"
+                min={0}
+                step={500000}
+                value={budget}
+                onChange={(event) => setBudget(event.target.value)}
+                placeholder="VD: 20000000"
+                className="mt-1 w-40 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-800 outline-none focus:border-blue-500"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={resetBuild}
+              className="rounded-xl border border-slate-200 px-3.5 py-2 text-sm font-bold text-slate-600 hover:bg-slate-100 transition"
+            >
+              Làm mới cấu hình
+            </button>
+          </div>
         </div>
+
+        {persistenceNotice ? (
+          <div role="status" className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            <span>{persistenceNotice}</span>
+            <button type="button" onClick={() => setPersistenceNotice('')} className="shrink-0 font-bold underline">Đóng</button>
+          </div>
+        ) : null}
 
         <div className="mt-8 grid gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
           <section className="space-y-5">
@@ -460,8 +706,7 @@ export default function PcBuilderPage() {
                           type="button"
                           onClick={() => {
                             setSelected((previous) => ({ ...previous, [option.key]: null }))
-                            setResult(null)
-                            setResultError('')
+                            invalidateCheckState()
                           }}
                           className="rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold text-slate-600 hover:bg-slate-100 transition"
                         >
@@ -574,6 +819,10 @@ export default function PcBuilderPage() {
 
                   <div className="grid gap-3 rounded-2xl bg-slate-50 p-3 text-sm">
                     <div className="flex items-center justify-between gap-3">
+                      <span className="text-slate-500">Tổng giá cấu hình</span>
+                      <strong className="text-blue-700 font-black">{formatPrice(result.totalPrice)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
                       <span className="text-slate-500">Công suất hệ thống ước tính</span>
                       <strong className="text-slate-900">{result.estimatedPower} W</strong>
                     </div>
@@ -586,6 +835,68 @@ export default function PcBuilderPage() {
                       <strong className="text-slate-900">{result.summary.selectedComponents}</strong>
                     </div>
                   </div>
+
+                  {!isCheckCurrent ? (
+                    <p className="rounded-xl bg-amber-50 p-3 text-xs font-semibold text-amber-700">
+                      Cấu hình vừa thay đổi. Vui lòng bấm &ldquo;Kiểm tra tương thích&rdquo; lại trước khi thêm vào giỏ hàng.
+                    </p>
+                  ) : null}
+
+                  {isCheckCurrent && result.compatible && !result.readyForCart ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 space-y-1">
+                      {(result.missingRequiredComponents?.length ?? 0) > 0 ? (
+                        <p>
+                          <strong>Thiếu linh kiện bắt buộc:</strong> {result.missingRequiredComponents?.join(', ')}. Vui lòng chọn đủ các linh kiện bắt buộc để thêm cấu hình vào giỏ hàng.
+                        </p>
+                      ) : null}
+                      {(result.outOfStockIds?.length ?? 0) > 0 ? (
+                        <p>Một hoặc nhiều linh kiện đã hết hàng. Vui lòng thay thế bằng sản phẩm còn hàng.</p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {canAddToCart ? (
+                    <div className="space-y-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={addBuildToCart}
+                        disabled={addingToCart || addedBuildSignature === buildSignature}
+                        className="w-full rounded-xl bg-emerald-600 px-4 py-3 text-sm font-black text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-emerald-300 transition"
+                      >
+                        {addingToCart
+                          ? 'Đang thêm vào giỏ hàng...'
+                          : addedBuildSignature === buildSignature
+                            ? '✓ Đã thêm cấu hình vào giỏ hàng'
+                            : 'Thêm cấu hình vào giỏ hàng'}
+                      </button>
+
+                      {cartMessage ? (
+                        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800 space-y-2">
+                          <p className="font-semibold">✓ {cartMessage}</p>
+                          <Link
+                            href="/cart"
+                            className="inline-flex rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                          >
+                            Xem giỏ hàng &amp; thanh toán
+                          </Link>
+                        </div>
+                      ) : null}
+
+                      {cartError ? (
+                        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700 space-y-2">
+                          <p>{cartError}</p>
+                          {!authenticated ? (
+                            <Link
+                              href="/login"
+                              className="inline-flex rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-800"
+                            >
+                              Đăng nhập ngay
+                            </Link>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               )}
             </div>
@@ -697,6 +1008,7 @@ export default function PcBuilderPage() {
                     type="button"
                     onClick={() => {
                       setSelected((previous) => ({ ...previous, [selectorKey]: product }))
+                      invalidateCheckState()
                       setSelectorKey(null)
                       setSelectorQuery('')
                     }}
