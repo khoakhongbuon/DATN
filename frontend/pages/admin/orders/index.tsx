@@ -73,7 +73,7 @@ export default function AdminOrdersPage() {
       setLoadingOrders(true)
       setError('')
       try {
-        const response = await apiFetch(`${API_BASE_URL}/api/orders`, {
+        const response = await apiFetch(`${API_BASE_URL}/api/orders?scope=admin`, {
           signal: controller.signal,
           headers: {
             Accept: 'application/json',

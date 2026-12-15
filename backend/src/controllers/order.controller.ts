@@ -15,7 +15,11 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
 
 export async function listOrders(req: Request, res: Response, next: NextFunction) {
   try {
-    const data = await service.listOrders(requireUserId(req), req.userRole)
+    const scope = typeof req.query.scope === 'string' ? req.query.scope : undefined
+    if (scope === 'admin' && req.userRole !== 'ADMIN') {
+      return res.status(403).json({ success: false, message: 'Forbidden: Admin access required' })
+    }
+    const data = await service.listOrders(requireUserId(req), req.userRole, scope)
     return res.json({ success: true, data })
   } catch (err) { next(err) }
 }

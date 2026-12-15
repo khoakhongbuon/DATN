@@ -129,8 +129,8 @@ export async function createOrder(userId: string, addressId: unknown) {
   })
 }
 
-export async function listOrders(userId: string, role?: string) {
-  const where = role === 'ADMIN' ? {} : { userId }
+export async function listOrders(userId: string, role?: string, scope?: string) {
+  const where = role === 'ADMIN' && scope === 'admin' ? {} : { userId }
   return prisma.order.findMany({
     where,
     orderBy: { createdAt: 'desc' },

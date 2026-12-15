@@ -144,7 +144,7 @@ test('getOrder prevents normal USER from accessing another user order', async ()
   }
 })
 
-test('listOrders allows ADMIN to see all orders and USER to see only their own', async () => {
+test('listOrders scopes to userId by default and allows ADMIN with scope=admin to see all orders', async () => {
   const prisma = (await import('../config/prisma')).default
   const originalFindMany = prisma.order.findMany
 
@@ -155,8 +155,17 @@ test('listOrders allows ADMIN to see all orders and USER to see only their own',
   }) as any
 
   try {
+    // Default personal view: even ADMIN only sees their own orders on /orders
     await listOrders('admin-id', 'ADMIN')
+    assert.deepEqual(capturedWhere, { userId: 'admin-id' })
+
+    // Explicit admin scope: ADMIN sees all orders
+    await listOrders('admin-id', 'ADMIN', 'admin')
     assert.deepEqual(capturedWhere, {})
+
+    // Non-admin cannot bypass userId filter even if scope='admin' is passed
+    await listOrders('customer-id', 'USER', 'admin')
+    assert.deepEqual(capturedWhere, { userId: 'customer-id' })
 
     await listOrders('customer-id', 'USER')
     assert.deepEqual(capturedWhere, { userId: 'customer-id' })
